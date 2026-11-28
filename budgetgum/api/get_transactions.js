@@ -70,9 +70,19 @@ module.exports = async (req, res) => {
   const endStr = today.toISOString().split('T')[0];
 
   try {
+    // accountsBalanceGet goes to the bank in real time, and it's the call most
+    // likely to fail (Plaid answers INTERNAL_SERVER_ERROR whenever the bank's
+    // side hiccups). A failed balance check shouldn't sink the whole sync: fall
+    // back to the balances transactionsGet already returned, which are as of
+    // Plaid's last pull from the bank.
     const [txRes, balRes, refresh] = await Promise.all([
       fetchAllTransactions(accessToken, startStr, endStr),
-      plaidClient.accountsBalanceGet({ access_token: accessToken }),
+      plaidClient.accountsBalanceGet({ access_token: accessToken }).catch(err => {
+        const detail = err.response?.data || { message: err.message };
+        if (detail?.error_code === 'ITEM_LOGIN_REQUIRED') throw err;
+        console.error('accountsBalanceGet failed, using cached balances:', JSON.stringify(detail));
+        return null;
+      }),
       req.body?.refresh === true ? requestRefresh(accessToken, REFRESH_MIN_MINUTES) : null,
     ]);
 
@@ -82,11 +92,11 @@ module.exports = async (req, res) => {
       .filter(t => t.date >= startStr)
       .map(mapTransaction);
 
-    const accounts = balRes.data.accounts.map(mapAccount);
+    const accounts = (balRes ? balRes.data.accounts : txRes.accounts).map(mapAccount);
 
     try { await kv.set(ACCOUNTS_KEY, accounts); } catch {}
 
-    res.status(200).json({ transactions, accounts, since: startStr, refresh });
+    res.status(200).json({ transactions, accounts, since: startStr, refresh, balanceLive: !!balRes });
   } catch (err) {
     const detail = err.response?.data || { message: err.message };
     console.error('get_transactions error:', JSON.stringify(detail));
