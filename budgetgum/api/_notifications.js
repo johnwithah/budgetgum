@@ -68,7 +68,8 @@ async function computeNotifications(state, { fresh = [], accounts = null, sent =
     ...(state.unmapped || []).map(t => t.id),
     ...(state.ignored || []),
   ]);
-  const envelopes = state.envelopes || [];
+  // Archived envelopes are finished — no reminders, no auto-matching.
+  const envelopes = (state.envelopes || []).filter(e => !e.archivedAt);
   const unseen = fresh.filter(t => !t.pending && !known.has(t.id) && t.date >= dataSince);
   const matched = [], needsSort = [];
   for (const t of unseen) {

@@ -126,7 +126,18 @@ export default function App() {
   // One state object, living on the server. Every device reads the same row.
   // localStorage is now just a cache so the app renders instantly offline.
   const [state, setState, syncStatus, saveNow, stateReady] = useCloudState(authState === "unlocked");
-  const { envelopes, transactions, accounts, unmapped } = state;
+  const { transactions, accounts, unmapped } = state;
+  // Archived envelopes stay in state (so their notes and transactions are kept)
+  // but drop out of everything live: lists, auto-matching, funding, alerts.
+  // `envelopes` is the ACTIVE set — almost every call site wants that. Use
+  // `allEnvelopes` only where an archived envelope must still resolve by id
+  // (naming a transaction that was paid to it, opening its archived detail).
+  const allEnvelopes = state.envelopes;
+  const envelopes = useMemo(() => allEnvelopes.filter(e => !e.archivedAt), [allEnvelopes]);
+  const archivedEnvelopes = useMemo(
+    () => allEnvelopes.filter(e => e.archivedAt).sort((a, b) => (a.archivedAt < b.archivedAt ? 1 : -1)),
+    [allEnvelopes]
+  );
 
   // Thin wrappers so every existing call site still reads naturally.
   const setEnvelopes    = useCallback(u => setState(s => ({...s, envelopes:    typeof u==="function" ? u(s.envelopes)    : u})), [setState]);
@@ -144,6 +155,7 @@ export default function App() {
   const [activityView, setActivityView] = useState("all");   // all | income
   const [insightsView, setInsightsView] = useState("spending");   // spending | debt | goals | income
   const [settings, setSettings] = useState(false);
+  const [showArchive, setShowArchive] = useState(false);
 
   const checkingBalance = useMemo(
     () => (accounts||[]).filter(a => a.type === "depository" && a.subtype !== "savings")
@@ -555,7 +567,7 @@ export default function App() {
   }
 
   function deleteEnvelope(id) {
-    const env = envelopes.find(e => e.id === id);
+    const env = allEnvelopes.find(e => e.id === id);
     if (env && isLocked(env, transactions, dataSince)) { showToast("🔒 Can't delete — autopay locked"); return; }
     setState(s => ({
       ...s,
@@ -564,6 +576,29 @@ export default function App() {
     }));
     setDetailEnv(null);
     showToast("Envelope deleted");
+  }
+
+  // ── Archive ───────────────────────────────────────────────────────────────
+  // A finished envelope (a paid-off debt, a one-time bill) goes to the archive
+  // with its notes and transactions intact. Whatever was still set aside goes
+  // back to Safe to Spend — an archived envelope reserves nothing, and it no
+  // longer auto-matches new bank transactions. Restore puts it back exactly
+  // as it was, minus that released funding.
+  function archiveEnvelope(id) {
+    const env = envelopes.find(e => e.id === id);
+    if (!env) return;
+    if (isLocked(env, transactions, dataSince)) { showToast("🔒 Can't archive — autopay locked"); return; }
+    const released = env.funded || 0;
+    setEnvelopes(p => p.map(e => e.id === id
+      ? { ...e, archivedAt: new Date().toISOString().split("T")[0], funded: 0 } : e));
+    setDetailEnv(null);
+    showToast(released > 0.005 ? `Archived — ${money(released)} back to safe to spend` : "Archived");
+  }
+
+  function restoreEnvelope(id) {
+    setEnvelopes(p => p.map(e => e.id === id ? { ...e, archivedAt: undefined } : e));
+    setDetailEnv(null);
+    showToast("Restored");
   }
 
   function assignTx(tx, envId, remember) {
@@ -1035,6 +1070,7 @@ export default function App() {
             <EnvelopesView envelopes={envelopes} transactions={transactions} dataSince={dataSince}
               onOpen={env=>setDetailEnv(env)} onFund={env=>setFundEnv(env)} />
           )}
+          <ArchiveLink count={archivedEnvelopes.length} onClick={()=>setShowArchive(true)} />
         </div>
       )}
 
@@ -1057,6 +1093,7 @@ export default function App() {
             <BillsView bills={bills} transactions={transactions} dataSince={dataSince}
               onOpen={env=>setDetailEnv(env)} onMarkPaid={env=>markPaid(env)} />
           )}
+          <ArchiveLink count={archivedEnvelopes.length} onClick={()=>setShowArchive(true)} />
         </div>
       )}
 
@@ -1198,7 +1235,7 @@ export default function App() {
                   : (a.date < b.date ? 1 : -1)))
                 .slice(0, 80)
                 .map(tx => {
-                const env = envelopes.find(e => e.id === tx.envelopeId);
+                const env = allEnvelopes.find(e => e.id === tx.envelopeId);
                 const isDeposit = tx.amount <= 0 || tx.kind === "deposit";
                 return (
                   <button key={tx.id} className="row row-tap" style={{width:"100%",textAlign:"left",background:"none",border:"none",fontFamily:"inherit",color:"#fff"}}
@@ -1210,7 +1247,7 @@ export default function App() {
                       <div style={{fontSize:15,fontWeight:500,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{tx.desc}</div>
                       <div style={{fontSize:12,color:"#636366",marginTop:1,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>
                         {tx.allocations
-                          ? `Split · ${tx.allocations.map(a => envelopes.find(e => e.id === a.envelopeId)?.name || "?").join(", ")}`
+                          ? `Split · ${tx.allocations.map(a => allEnvelopes.find(e => e.id === a.envelopeId)?.name || "?").join(", ")}`
                           : isDeposit ? "Deposit" : env?.name || "Unassigned"} · {tx.date}
                       </div>
                     </div>
@@ -1242,12 +1279,23 @@ export default function App() {
                       onDisconnectBank={async()=>{ await api("/api/disconnect_bank"); setBankConnected(false); setAccounts([]); showToast("Bank disconnected"); }}
                       onLogout={logout} onClose={()=>setSettings(false)} onToast={showToast} />}
       {editEnv   && <EnvelopeForm initial={editEnv} onSave={saveEnvelope} onCancel={()=>setEditEnv(null)} />}
-      {detailEnv && <EnvelopeDetail env={envelopes.find(e=>e.id===detailEnv.id) || detailEnv}
+      {showArchive && <ArchiveSheet envelopes={archivedEnvelopes} transactions={transactions}
+                      onOpen={env=>{ setDetailEnv(env); setShowArchive(false); }}
+                      onClose={()=>setShowArchive(false)} />}
+      {detailEnv && (allEnvelopes.find(e=>e.id===detailEnv.id) || detailEnv).archivedAt &&
+                    <ArchivedEnvelopeDetail env={allEnvelopes.find(e=>e.id===detailEnv.id) || detailEnv}
+                      transactions={transactions}
+                      onClose={()=>{ setDetailEnv(null); setShowArchive(true); }}
+                      onRestore={()=>restoreEnvelope(detailEnv.id)}
+                      onDelete={()=>{ deleteEnvelope(detailEnv.id); setShowArchive(archivedEnvelopes.length > 1); }} />}
+      {detailEnv && !(allEnvelopes.find(e=>e.id===detailEnv.id) || detailEnv).archivedAt &&
+                    <EnvelopeDetail env={envelopes.find(e=>e.id===detailEnv.id) || detailEnv}
                       transactions={transactions}
                       dataSince={dataSince}
                       onClose={()=>setDetailEnv(null)}
                       onEdit={()=>{ setEditEnv(detailEnv); setDetailEnv(null); }}
                       onDelete={()=>deleteEnvelope(detailEnv.id)}
+                      onArchive={()=>archiveEnvelope(detailEnv.id)}
                       onFund={()=>{ setFundEnv(detailEnv); setDetailEnv(null); }}
                       onMarkPaid={()=>markPaid(detailEnv)}
                       onMarkPeriodPaid={markPeriodPaid}
@@ -1281,7 +1329,7 @@ export default function App() {
       {splitTx   && <SplitSheet tx={transactions.find(t => t.id === splitTx.id) || splitTx}
                       envelopes={envelopes} transactions={transactions} dataSince={dataSince}
                       onSave={splitCredit} onClose={()=>setSplitTx(null)} />}
-      {txDetail  && <TransactionDetail tx={transactions.find(t => t.id === txDetail.id) || txDetail} envelopes={envelopes}
+      {txDetail  && <TransactionDetail tx={transactions.find(t => t.id === txDetail.id) || txDetail} envelopes={allEnvelopes}
                       onSplit={t=>{ setSplitTx(t); setTxDetail(null); }}
                       onRemoveSplit={t=>splitCredit(t, [])}
                       onMove={moveTransaction}
@@ -1625,10 +1673,13 @@ function IncomeView({ transactions, onOpenTx }) {
 // ═════════════════════════════════════════════════════════════════════════════
 // TRANSACTION DETAIL — move, re-queue, or delete a sorted transaction
 // ═════════════════════════════════════════════════════════════════════════════
-function TransactionDetail({ tx, envelopes, onMove, onRequeue, onDelete, onSetPeriod, onConvertToDeposit, onSplit, onRemoveSplit, onClose }) {
+function TransactionDetail({ tx, envelopes: allEnvelopes, onMove, onRequeue, onDelete, onSetPeriod, onConvertToDeposit, onSplit, onRemoveSplit, onClose }) {
   const [moving, setMoving] = useState(false);
   const [confirmDel, setConfirmDel] = useState(false);
-  const env = envelopes.find(e => e.id === tx.envelopeId);
+  // Names resolve against every envelope (a payment to an archived bill still
+  // says where it went); move targets are active envelopes only.
+  const env = allEnvelopes.find(e => e.id === tx.envelopeId);
+  const envelopes = allEnvelopes.filter(e => !e.archivedAt);
   const isDeposit = tx.amount <= 0 || tx.kind === "deposit";
 
   return (
@@ -1659,7 +1710,7 @@ function TransactionDetail({ tx, envelopes, onMove, onRequeue, onDelete, onSetPe
             {tx.allocations ? (
               <div className="grp" style={{marginBottom:8}}>
                 {tx.allocations.map(a => {
-                  const e = envelopes.find(x => x.id === a.envelopeId);
+                  const e = allEnvelopes.find(x => x.id === a.envelopeId);
                   return (
                     <div key={a.envelopeId} className="row">
                       {e ? <EnvIcon env={e} size={30} radius={8} /> : <div className="ibox">?</div>}
@@ -3232,8 +3283,9 @@ function EnvelopeForm({ initial, onSave, onCancel }) {
   );
 }
 
-function EnvelopeDetail({ env, transactions, dataSince, onClose, onEdit, onDelete, onFund, onMarkPaid, onMarkPeriodPaid, onUnmarkPeriod, onSetPeriodNote, onTogglePeriodNoteCleared, onSetPeriodAmount, onUpdateAmount, onToggleAutoAmount }) {
+function EnvelopeDetail({ env, transactions, dataSince, onClose, onEdit, onDelete, onArchive, onFund, onMarkPaid, onMarkPeriodPaid, onUnmarkPeriod, onSetPeriodNote, onTogglePeriodNoteCleared, onSetPeriodAmount, onUpdateAmount, onToggleAutoAmount }) {
   const [confirmDel, setConfirmDel] = useState(false);
+  const [confirmArchive, setConfirmArchive] = useState(false);
   const [editingNoteKey, setEditingNoteKey] = useState(null);
   const [noteDraft, setNoteDraft] = useState("");
   const [editingAmount, setEditingAmount] = useState(false);
@@ -3586,12 +3638,178 @@ function EnvelopeDetail({ env, transactions, dataSince, onClose, onEdit, onDelet
 
       <div style={{display:"flex",gap:8,marginTop:6}}>
         <button className="btn-dim" style={{flex:1}} onClick={onEdit}>Edit</button>
-        {!confirmDel ? (
-          <button className="btn-dim" style={{flex:1,color:"#ff375f"}} onClick={()=>setConfirmDel(true)} disabled={locked}>Delete</button>
+        {!confirmArchive ? (
+          <button className="btn-dim" style={{flex:1}} onClick={()=>{ setConfirmArchive(true); setConfirmDel(false); }} disabled={locked}>Archive</button>
         ) : (
-          <button className="btn-dim" style={{flex:1,background:"#ff375f",color:"#fff"}} onClick={onDelete}>Really delete?</button>
+          <button className="btn-dim" style={{flex:1,background:"#0a84ff",color:"#fff"}} onClick={onArchive}>Archive it?</button>
         )}
       </div>
+      {confirmArchive && (env.funded || 0) > 0.005 && (
+        <div style={{fontSize:12,color:"#8e8e93",textAlign:"center",marginTop:8,lineHeight:1.5}}>
+          The {money(env.funded)} set aside here goes back to safe to spend.
+        </div>
+      )}
+      {!confirmDel ? (
+        <button className="tiny-link" style={{display:"block",margin:"14px auto 0",color:"#ff375f"}}
+          onClick={()=>{ setConfirmDel(true); setConfirmArchive(false); }} disabled={locked}>Delete instead</button>
+      ) : (
+        <button className="btn-dim" style={{marginTop:8,background:"#ff375f",color:"#fff"}} onClick={onDelete}>
+          Really delete? Notes are lost and its transactions become unassigned
+        </button>
+      )}
+    </Sheet>
+  );
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// ARCHIVE — finished envelopes (a paid-off debt, a one-time bill) kept for the
+// record. Read-only: notes and transactions as they were, plus Restore and a
+// permanent Delete.
+// ═════════════════════════════════════════════════════════════════════════════
+function ArchiveLink({ count, onClick }) {
+  if (!count) return null;
+  return (
+    <button className="btn-dim" style={{marginTop:22,color:"#8e8e93"}} onClick={onClick}>
+      🗄 Archived ({count})
+    </button>
+  );
+}
+
+function ArchiveSheet({ envelopes, transactions, onOpen, onClose }) {
+  return (
+    <Sheet onClose={onClose} title="Archived">
+      {envelopes.length === 0 ? (
+        <div className="card" style={{padding:24,textAlign:"center",color:"#636366",fontSize:14}}>
+          Nothing archived.
+        </div>
+      ) : (
+        <div className="grp">
+          {envelopes.map(env => {
+            const mine = transactions.filter(t => t.envelopeId === env.id && t.amount > 0);
+            const total = mine.reduce((s, t) => s + t.amount, 0);
+            return (
+              <button key={env.id} className="row row-tap" onClick={()=>onOpen(env)}
+                style={{width:"100%",textAlign:"left",background:"none",border:"none",fontFamily:"inherit",color:"#fff"}}>
+                <EnvIcon env={env} size={36} radius={10} />
+                <div style={{flex:1,minWidth:0}}>
+                  <div style={{fontSize:15,fontWeight:500,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{env.name}</div>
+                  <div style={{fontSize:12,color:"#636366",marginTop:1}}>
+                    {TYPE_META[env.type]?.label} · archived {fmtDay(env.archivedAt)}
+                  </div>
+                </div>
+                <div style={{textAlign:"right"}}>
+                  <div style={{fontSize:14,fontWeight:600,color:"#aeaeb2"}}>{money(total)}</div>
+                  <div style={{fontSize:10.5,color:"#636366"}}>{mine.length} payment{mine.length === 1 ? "" : "s"}</div>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </Sheet>
+  );
+}
+
+function fmtDay(iso) {
+  if (!iso) return "";
+  return new Date(iso + "T00:00:00").toLocaleDateString("en-US", { month:"short", day:"numeric", year:"numeric" });
+}
+
+function ArchivedEnvelopeDetail({ env, transactions, onClose, onRestore, onDelete }) {
+  const [confirmDel, setConfirmDel] = useState(false);
+  const notes = Object.entries(env.periodNotes || {})
+    .filter(([, v]) => v && v.text)
+    .sort(([a], [b]) => (a < b ? 1 : -1));
+  const mine = transactions.filter(t => t.envelopeId === env.id);
+  const paidTotal = mine.filter(t => t.amount > 0).reduce((s, t) => s + t.amount, 0);
+
+  return (
+    <Sheet onClose={onClose} title={null}>
+      <div style={{textAlign:"center",marginBottom:20}}>
+        <div style={{display:"flex",justifyContent:"center",marginBottom:10}}>
+          <EnvIcon env={env} size={64} radius={16} bg={env.color+"1f"} />
+        </div>
+        <div style={{fontSize:12,color:"#8e8e93",letterSpacing:".4px",textTransform:"uppercase"}}>{TYPE_META[env.type]?.label}</div>
+        <div style={{fontSize:24,fontWeight:700,letterSpacing:"-.7px",marginTop:2}}>{env.name}</div>
+        <div style={{display:"inline-block",marginTop:8,background:"#2c2c2e",color:"#aeaeb2",borderRadius:20,padding:"4px 12px",fontSize:12,fontWeight:700}}>
+          🗄 ARCHIVED {fmtDay(env.archivedAt).toUpperCase()}
+        </div>
+      </div>
+
+      <div className="card" style={{padding:"14px 16px",marginBottom:12,display:"flex"}}>
+        <div style={{flex:1}}>
+          <div style={{fontSize:11.5,color:"#8e8e93",fontWeight:500,marginBottom:4}}>Paid in total</div>
+          <div style={{fontSize:18,fontWeight:700,letterSpacing:"-.8px"}}>{money(paidTotal)}</div>
+        </div>
+        {env.type === TYPES.DEBT && (
+          <div style={{flex:1,textAlign:"right"}}>
+            <div style={{fontSize:11.5,color:"#8e8e93",fontWeight:500,marginBottom:4}}>Balance left</div>
+            <div style={{fontSize:18,fontWeight:700,letterSpacing:"-.8px",color:(env.currentBalance||0) > 0.005 ? "#ffd60a" : "#30d158"}}>
+              {money(env.currentBalance || 0)}
+            </div>
+          </div>
+        )}
+        {env.type === TYPES.GOAL && (
+          <div style={{flex:1,textAlign:"right"}}>
+            <div style={{fontSize:11.5,color:"#8e8e93",fontWeight:500,marginBottom:4}}>Saved</div>
+            <div style={{fontSize:18,fontWeight:700,letterSpacing:"-.8px"}}>{money(env.currentBalance || 0)}</div>
+          </div>
+        )}
+      </div>
+
+      {(env.note || env.flagAmount != null || env.flagLabel) && (
+        <div className="card" style={{padding:14,marginBottom:12,border:"1px solid #64d2ff22"}}>
+          {(env.flagAmount != null || env.flagLabel) && (
+            <div style={{display:"flex",alignItems:"center",gap:7,marginBottom:env.note?10:0,
+                         paddingBottom:env.note?10:0,borderBottom:env.note?".5px solid rgba(255,255,255,.07)":"none"}}>
+              <span style={{fontSize:14}}>🔖</span>
+              {env.flagLabel && <span style={{fontSize:13.5,color:"#aeaeb2",flex:1}}>{env.flagLabel}</span>}
+              {env.flagAmount != null && <span style={{fontSize:16,fontWeight:700,color:"#64d2ff",letterSpacing:"-.3px"}}>{money(env.flagAmount)}</span>}
+            </div>
+          )}
+          {env.note && (
+            <div style={{fontSize:13.5,color:"#c7c7cc",lineHeight:1.5,whiteSpace:"pre-wrap"}}>{env.note}</div>
+          )}
+        </div>
+      )}
+
+      {notes.length > 0 && (
+        <>
+          <div className="sec">Period Notes</div>
+          <div className="grp" style={{marginBottom:12}}>
+            {notes.map(([key, n]) => (
+              <div key={key} className="row">
+                <span style={{fontSize:11}}>🔖</span>
+                <div style={{flex:1,minWidth:0,fontSize:13,color:n.cleared?"#636366":"#c7c7cc",
+                  textDecoration:n.cleared?"line-through":"none"}}>{n.text}</div>
+                <div style={{fontSize:11.5,color:"#636366"}}>{fmtDay(key)}</div>
+              </div>
+            ))}
+          </div>
+        </>
+      )}
+
+      {mine.length === 0 && (
+        <div className="card" style={{padding:18,textAlign:"center",color:"#636366",fontSize:13,marginBottom:12}}>
+          No transactions were assigned to this envelope.
+        </div>
+      )}
+      <EnvelopeTransactions env={env} transactions={transactions} />
+      {isBill(env.type) && <SplitShares env={env} transactions={transactions} />}
+
+      <div style={{display:"flex",gap:8,marginTop:6}}>
+        <button className="btn-dim" style={{flex:1}} onClick={onRestore}>Restore</button>
+        {!confirmDel ? (
+          <button className="btn-dim" style={{flex:1,color:"#ff375f"}} onClick={()=>setConfirmDel(true)}>Delete</button>
+        ) : (
+          <button className="btn-dim" style={{flex:1,background:"#ff375f",color:"#fff"}} onClick={onDelete}>Delete forever?</button>
+        )}
+      </div>
+      {confirmDel && (
+        <div style={{fontSize:12,color:"#8e8e93",textAlign:"center",marginTop:8,lineHeight:1.5}}>
+          Its notes are gone for good. Its transactions stay in Activity, unassigned.
+        </div>
+      )}
     </Sheet>
   );
 }
