@@ -785,48 +785,76 @@ export default function App() {
   }
 
   async function handleLinked() { setBankConnected(true); showToast("Bank connected"); await syncBank(); }
+  // Lock first, network second: the screen covers your balances the instant
+  // the decision is made, not after a round-trip to the server.
   async function logout() {
-    await api("/api/logout").catch(()=>{});
     clearCache();              // don't leave balances in browser storage while locked
     setAuthState("locked");
+    await api("/api/logout").catch(()=>{});
   }
 
   // ── AUTO-LOCK ─────────────────────────────────────────────────────────────
-  // Walk away from the laptop and the app locks itself. This calls the real
-  // logout endpoint rather than just covering the screen — the session cookie
-  // is destroyed, so reopening the tab (or hitting back) can't get you in.
+  // Stop using the app and it locks itself — this page's timer for precision,
+  // and the server for certainty. The session cookie itself goes dead after the
+  // same idle window (see _auth.js), so a killed PWA, a closed tab, or a
+  // browser restart can't reopen straight into your balances. While you're
+  // active, a throttled heartbeat (POST /api/session) keeps it alive.
   //
-  // Any real interaction resets the clock. We deliberately don't count
-  // mousemove: a nudged desk or a cat shouldn't keep your bank data on screen.
+  // Activity is a deliberate act: tap, click, key, scroll. Not mousemove (a
+  // nudged desk or a cat), and not window focus — coming BACK to the app is
+  // exactly the moment to check the clock, so it must never reset it.
   const lastActivity = useRef(Date.now());
-  const lockMinutes = state.autoLockMinutes ?? 10;
+  const lockMinutes = state.autoLockMinutes ?? 2;
 
   useEffect(() => {
     if (authState !== "unlocked" || lockMinutes === 0) return;
 
-    const bump = () => { lastActivity.current = Date.now(); };
-    const events = ["mousedown", "keydown", "touchstart", "scroll", "focus"];
-    events.forEach(e => window.addEventListener(e, bump, { passive: true }));
-
+    // The clock starts at unlock — not at whenever this component first mounted.
+    lastActivity.current = Date.now();
+    let lastBeat = 0;
     const limit = lockMinutes * 60 * 1000;
 
-    const check = () => {
-      if (Date.now() - lastActivity.current >= limit) logout();
+    const heartbeat = async () => {
+      lastBeat = Date.now();
+      try {
+        const r = await fetch("/api/session", { method: "POST", credentials: "same-origin" });
+        if (r.status === 401) logout();   // the server already timed us out
+      } catch {}                          // offline — the page timer still guards
     };
+    heartbeat();   // adopt the current lock setting right away
+
+    const check = () => {
+      if (Date.now() - lastActivity.current >= limit) { logout(); return true; }
+      return false;
+    };
+
+    const bump = () => {
+      // An old page waking up gets judged before the tap that woke it counts.
+      if (check()) return;
+      lastActivity.current = Date.now();
+      if (Date.now() - lastBeat > 20000) heartbeat();
+    };
+    const events = ["mousedown", "keydown", "touchstart", "wheel", "scroll"];
+    // Capture phase: scrolling inside a sheet doesn't bubble up to window.
+    events.forEach(e => window.addEventListener(e, bump, { passive: true, capture: true }));
 
     // Poll rather than one long timeout, so a laptop that was asleep for an
     // hour locks the moment it wakes instead of when a stale timer fires.
-    const timer = setInterval(check, 15000);
+    const timer = setInterval(check, 5000);
 
-    // Coming back to a backgrounded tab is the highest-risk moment — check
-    // immediately rather than waiting up to 15s for the next poll.
+    // Coming back — tab shown, window focused, or iOS restoring a cached page —
+    // is the highest-risk moment. Check immediately.
     const onVisible = () => { if (document.visibilityState === "visible") check(); };
     document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("focus", check);
+    window.addEventListener("pageshow", check);
 
     return () => {
-      events.forEach(e => window.removeEventListener(e, bump));
+      events.forEach(e => window.removeEventListener(e, bump, { capture: true }));
       clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("focus", check);
+      window.removeEventListener("pageshow", check);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [authState, lockMinutes]);
@@ -2011,8 +2039,8 @@ function SettingsSheet({ state, saveNow, syncStatus, bankConnected, hasPasskey, 
           Signs you out when you stop using it, so your balances aren't sitting on screen.
         </div>
         <div style={{display:"flex",gap:6}}>
-          {[[5,"5m"],[10,"10m"],[30,"30m"],[60,"1h"],[0,"Never"]].map(([m,label])=>{
-            const on = (state.autoLockMinutes ?? 10) === m;
+          {[[2,"2m"],[5,"5m"],[10,"10m"],[30,"30m"],[0,"Never"]].map(([m,label])=>{
+            const on = (state.autoLockMinutes ?? 2) === m;
             return (
               <button key={m} onClick={()=>{ saveNow({...state, autoLockMinutes:m}); onToast(m===0?"Auto-lock off":`Locks after ${label}`); }}
                 style={{flex:1,background:on?"#c5f135":"#2c2c2e",color:on?"#000":"#fff",border:"none",

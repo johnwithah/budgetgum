@@ -15,7 +15,7 @@
 
 const { kv } = require('@vercel/kv');
 const { requireAuth, handlePreflight } = require('./_auth');
-const { STATE_KEY } = require('./_kv');
+const { STATE_KEY, LOCK_MINUTES_KEY } = require('./_kv');
 
 // Guard against a runaway payload wedging the store.
 const MAX_BYTES = 1_500_000; // ~1.5 MB
@@ -28,7 +28,7 @@ const EMPTY = {
   ignored: [],
   lastSync: null,
   importSince: '2026-07-14',
-  autoLockMinutes: 10,
+  autoLockMinutes: 2,
   // Push notification preferences. Defaults live in _notifications.js and
   // EMPTY_STATE in src/useCloudState.js; null means "use the defaults."
   notifications: null,
@@ -68,7 +68,8 @@ module.exports = async (req, res) => {
       ignored:      body.ignored      || [],
       lastSync:     body.lastSync     || null,
       importSince:  body.importSince  || '2026-07-14',
-      autoLockMinutes: typeof body.autoLockMinutes === 'number' ? body.autoLockMinutes : 10,
+      autoLockMinutes: Number.isInteger(body.autoLockMinutes) && body.autoLockMinutes >= 0 && body.autoLockMinutes <= 1440
+        ? body.autoLockMinutes : 2,
       notifications: body.notifications && typeof body.notifications === 'object' && !Array.isArray(body.notifications)
         ? body.notifications : null,
       updatedAt:    Date.now(),
@@ -81,6 +82,8 @@ module.exports = async (req, res) => {
 
     try {
       await kv.set(STATE_KEY, payload);
+      // Mirrored for the auth layer, which enforces the idle lock server-side.
+      await kv.set(LOCK_MINUTES_KEY, payload.autoLockMinutes);
       return res.status(200).json({ ok: true, updatedAt: payload.updatedAt });
     } catch (err) {
       console.error('state POST failed:', err.message);

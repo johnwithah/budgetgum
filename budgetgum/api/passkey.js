@@ -28,7 +28,7 @@ const {
   generateAuthenticationOptions, verifyAuthenticationResponse,
 } = require('@simplewebauthn/server');
 const { isoBase64URL } = require('@simplewebauthn/server/helpers');
-const { requireAuth, handlePreflight, createSessionToken, sessionCookieHeader } = require('./_auth');
+const { requireAuth, handlePreflight, newSessionCookie } = require('./_auth');
 const { PASSKEYS_KEY, CHALLENGE_PREFIX } = require('./_kv');
 
 const CHALLENGE_TTL_SECONDS = 300;
@@ -165,7 +165,7 @@ module.exports = async (req, res) => {
       stored.lastUsedAt = new Date().toISOString();
       await kv.set(PASSKEYS_KEY, passkeys);
 
-      res.setHeader('Set-Cookie', sessionCookieHeader(createSessionToken()));
+      res.setHeader('Set-Cookie', await newSessionCookie());
       return res.status(200).json({ ok: true });
     }
 

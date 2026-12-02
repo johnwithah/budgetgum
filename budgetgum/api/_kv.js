@@ -34,6 +34,11 @@ module.exports = {
   // half never leaves your device's secure enclave.
   PASSKEYS_KEY: 'auth:passkeys',
 
+  // The auto-lock setting (minutes idle, 0 = never), copied out of app:state
+  // on every save so the auth layer can read one tiny key instead of the whole
+  // budget blob. See getLockMinutes in _auth.js.
+  LOCK_MINUTES_KEY: 'auth:lock_minutes',
+
   // One-time WebAuthn challenges, `${prefix}${purpose}`, expiring in 5 minutes.
   CHALLENGE_PREFIX: 'auth:challenge:',
 };

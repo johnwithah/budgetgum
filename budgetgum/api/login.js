@@ -8,7 +8,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 const bcrypt = require('bcryptjs');
-const { createSessionToken, sessionCookieHeader, handlePreflight } = require('./_auth');
+const { newSessionCookie, handlePreflight } = require('./_auth');
 
 // Crude in-memory rate limit. Serverless functions get recycled, so this is not
 // airtight — but it does slow down a naive password-guessing loop hitting a warm
@@ -69,6 +69,6 @@ module.exports = async (req, res) => {
   // Success — reset their attempt counter and hand out a session.
   attempts.delete(ip);
 
-  res.setHeader('Set-Cookie', sessionCookieHeader(createSessionToken()));
+  res.setHeader('Set-Cookie', await newSessionCookie());
   res.status(200).json({ ok: true });
 };
