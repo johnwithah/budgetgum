@@ -4010,13 +4010,15 @@ function SplitSheet({ tx, envelopes, transactions, dataSince, onSave, onClose })
       amount: amt > 0 ? String(Math.round(amt * 100) / 100) : "",
       funds: !p.paid,
       periodKey: p.key,
+      iou: Boolean(iou),
     }]);
   }
 
-  // Flip a share between "pays back the IOU" and "counts toward the current bill".
-  function retarget(env, toKey) {
+  // Flip a share between "pays back the IOU" and "a regular share of the
+  // current bill". Only IOU shares count against what's owed.
+  function retarget(env, toKey, iou) {
     const p = periodInfo(env, toKey);
-    update(env.id, { periodKey: p.key, funds: !p.paid });
+    update(env.id, { periodKey: p.key, funds: !p.paid, iou });
   }
   const update = (id, patch) => setRows(rows.map(r => r.envelopeId === id ? { ...r, ...patch } : r));
 
@@ -4048,7 +4050,7 @@ function SplitSheet({ tx, envelopes, transactions, dataSince, onSave, onClose })
           const iou = iouFor(env);
           const { key, due, paid } = row ? { ...periodInfo(env, row.periodKey), due: row.periodKey === current.key ? current.due : new Date(row.periodKey + "T00:00:00") } : current;
           const amt = targetAmount(env, key);
-          const onIou = row && iou && row.periodKey === iou.key;
+          const onIou = Boolean(row?.iou);
           return (
             <div key={env.id} style={{background:row?"#c5f13512":"#2c2c2e",border:row?"1px solid #c5f13566":"1px solid transparent",borderRadius:13,padding:"11px 13px"}}>
               <button onClick={()=>toggleBill(env)}
@@ -4076,13 +4078,13 @@ function SplitSheet({ tx, envelopes, transactions, dataSince, onSave, onClose })
                   </button>
                 </div>
               )}
-              {row && iou && iou.key !== current.key && (
-                <button onClick={()=>retarget(env, onIou ? current.key : iou.key)}
+              {row && (iou || onIou) && (
+                <button onClick={()=>onIou ? retarget(env, current.key, false) : retarget(env, iou.key, true)}
                   style={{marginTop:7,width:"100%",background:onIou?"#64d2ff1f":"#3a3a3c",color:onIou?"#64d2ff":"#aeaeb2",border:"none",borderRadius:9,
                           padding:"8px 10px",fontSize:12,fontWeight:600,cursor:"pointer",fontFamily:"inherit",textAlign:"left"}}>
                   {onIou
-                    ? `🤝 Pays back ${iou.who || "IOU"} · ${periodLabel(new Date(iou.key+"T00:00:00"))} (${money(iou.remaining)} owed) — tap for ${periodLabel(current.due)} bill`
-                    : `Counts toward ${periodLabel(current.due)} — tap to pay back ${iou.who || "IOU"}'s ${money(iou.remaining)}`}
+                    ? `🤝 Pays back ${iou?.who || "the IOU"}${iou ? ` · ${periodLabel(new Date(iou.key+"T00:00:00"))} (${money(iou.remaining)} owed)` : ""} — tap if it's a regular share`
+                    : `Regular share of ${periodLabel(current.due)} — tap if it pays back ${iou.who || "the IOU"}'s ${money(iou.remaining)}`}
                 </button>
               )}
             </div>
@@ -4134,6 +4136,7 @@ function SplitShares({ env, transactions }) {
               <div style={{fontSize:11.5,color:"#636366",marginTop:1}}>
                 {new Date(sh.tx.date+"T00:00:00").toLocaleDateString("en-US",{month:"short",day:"numeric"})}
                 {sh.periodKey && ` · ${periodLabel(new Date(sh.periodKey+"T00:00:00"))} bill`}
+                {sh.iou && " · IOU payback"}
                 {sh.funds ? " · funded" : " · recorded"}
               </div>
             </div>

@@ -991,16 +991,19 @@ export function splitsForEnvelope(env, transactions) {
 // ── Owed to you ───────────────────────────────────────────────────────────────
 // You covered someone's share of a bill ("Sydney owes $650 for December rent").
 // That IOU lives on the bill's per-period note: `owedBy`, `owedAmount`,
-// `owedSince`. What's still outstanding is DERIVED: the IOU minus every split
-// share that landed on the same envelope and the same period. So when Sydney's
-// transfer arrives and you split it onto December rent, the IOU shrinks — or
-// vanishes — without anyone having to remember to tick it off. A manual
+// `owedSince`. What's still outstanding is DERIVED: the IOU minus the split
+// shares marked as paying it back (`iou: true` on the allocation — the split
+// sheet sets that by default while an IOU is open) on the same envelope and
+// period. Only marked shares count: a roommate's regular share of the same
+// bill, split before you fronted the rest, must not cancel the IOU. So when
+// Sydney's payback arrives and you split it onto December rent, the IOU
+// shrinks — or vanishes — without anyone having to remember to tick it off. A manual
 // "Clear" on the note still works, for an IOU you forgave or settled in cash.
 export function repaidForPeriod(env, key, transactions) {
   let sum = 0;
   for (const t of transactions) {
     for (const a of allocationsOf(t)) {
-      if (a.envelopeId === env.id && a.periodKey === key) sum += a.amount || 0;
+      if (a.iou && a.envelopeId === env.id && a.periodKey === key) sum += a.amount || 0;
     }
   }
   return Math.round(sum * 100) / 100;
