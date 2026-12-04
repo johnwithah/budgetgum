@@ -2435,6 +2435,7 @@ function NotificationSettings({ state, saveNow, onToast }) {
         </div>
       )}
       {prefRow("0% promo ending", "Debt envelopes with a promo end date", "promo")}
+      {prefRow("Money owed to you", "A weekly nudge while a shared bill or IOU is still unpaid", "owed")}
 
       {server?.configured && (
         <div style={{fontSize:11.5,color:"#636366",marginTop:6}}>

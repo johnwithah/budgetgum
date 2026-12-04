@@ -50,6 +50,7 @@ export const EMPTY_STATE = {
     sort: true,
     lowBalance: true, lowThreshold: 100,
     promo: true,
+    owed: true,
   },
 };
 

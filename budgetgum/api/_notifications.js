@@ -20,6 +20,7 @@ const DEFAULT_PREFS = {
   lowBalance: true,     // Safe to Spend below a threshold
   lowThreshold: 100,
   promo: true,          // 0% promo APR cliffs on debt envelopes
+  owed: true,           // shared-bill shares and IOUs still unpaid
 };
 
 const prefsOf = state => ({ ...DEFAULT_PREFS, ...(state.notifications || {}) });
@@ -216,6 +217,43 @@ async function computeNotifications(state, { fresh = [], accounts = null, sent =
         body = risk.message;
       }
       if (!already(k)) out.push({ keys: [k], level, title, body, url, tag: k });
+    }
+  }
+
+  // ── Money owed to you ─────────────────────────────────────────────────────
+  // A roommate's share or an IOU that's still outstanding (see owedToYou in
+  // engine.js — the same list as the Home card). Pending shares (bill not due
+  // or paid yet) never nag. The first nudge comes a week after it became owed,
+  // then once a week while it stays open: the dedupe key carries the week
+  // number, so each week fires once no matter how many checks run. Everything
+  // due a nudge goes out as ONE notification — a list, not a pile of pings.
+  if (prefs.owed) {
+    const due = [];
+    for (const o of E.owedToYou(envs, transactions, dataSince)) {
+      if (o.pending) continue;
+      const age = E.daysBetween(new Date(o.since + 'T00:00:00'), today);
+      const week = Math.floor(age / 7);
+      if (week < 1) continue;
+      const k = `owed:${o.env.id}:${o.key}:w${week}`;
+      if (!already(k)) due.push({ ...o, age, k });
+    }
+    if (due.length) {
+      const what = o => `${o.env.name} · ${E.periodLabel(new Date(o.key + 'T00:00:00'))}`;
+      const total = due.reduce((s, o) => s + o.remaining, 0);
+      const single = due.length === 1 ? due[0] : null;
+      out.push({
+        keys: due.map(o => o.k),
+        level: 'info',
+        title: single
+          ? `${single.who || 'Someone'} still owes you ${E.money(single.remaining)}`
+          : `${E.money(total)} still owed to you`,
+        body: single
+          ? `${what(single)}, ${single.age} days now.${single.repaid > 0 ? ` ${E.money(single.repaid)} of ${E.money(single.owed)} came in so far.` : ''}`
+          : due.slice(0, 3).map(o => `${o.who || 'Someone'}: ${E.money(o.remaining)} (${what(o)})`).join(' · ') +
+            (due.length > 3 ? ` +${due.length - 3} more` : ''),
+        url: '/',
+        tag: 'owed',
+      });
     }
   }
 
