@@ -13,7 +13,7 @@ import {
   matchEnvelope, normalizeMerchant,
   allocationsOf, splitsForEnvelope, matchSplit, incomeAmount,
   owedToYou, owedStatus, oldestOpenOwed, noteActive, noteSummary,
-  isShared, shareCovers, shareStatuses, suggestShareSplit,
+  isShared, shareCovers, shareStatuses, suggestShareSplit, shareBreakdown,
   incomeByMonth, incomeBySource, incomeByWeek, incomeStats, incomeTransactions,
   money, daysBetween, DOW,
 } from "./engine";
@@ -1073,6 +1073,9 @@ export default function App() {
                             ? ` · ${money(o.repaid)} of ${money(o.owed)} ${o.pending ? "in" : "paid"}`
                             : o.repaid > 0 && ` · ${money(o.repaid)} of ${money(o.owed)} back`}
                         </div>
+                        {o.kind === "share" && (
+                          <SharedBar b={shareBreakdown(o.env, o.key, transactions, dataSince)} compact style={{marginTop:6,marginRight:6}} />
+                        )}
                       </div>
                       <div style={{textAlign:"right"}}>
                         <div style={{fontSize:14,fontWeight:700,color:o.pending?"#8e8e93":"#64d2ff"}}>{money(o.remaining)}</div>
@@ -2565,6 +2568,64 @@ function SpendingView({ envelopes, transactions, onOpen }) {
 
 // A small manual reminder tag — "Sydney owes $100" — shown on cards and detail.
 // Purely something you typed; no math behind it.
+// The split progress bar for a shared bill: two lanes, sized to each
+// person's share. Yours fills lime as you set money aside (full once the bill
+// is paid); theirs fills blue as their transfers come in. If the bill got paid
+// before they covered their part, the gap is hatched — the money you fronted,
+// i.e. what they owe you. `b` comes from shareBreakdown() in engine.js.
+const LIME = "#c5f135", BLUE = "#64d2ff";
+const HATCH = `repeating-linear-gradient(135deg, ${BLUE}66 0 3px, transparent 3px 7px)`;
+function SharedBar({ b, compact = false, style }) {
+  if (!b || b.bill <= 0) return null;
+  const h = compact ? 5 : 10;
+  const pct = (n, of) => `${of > 0 ? Math.min(100, Math.max(0, n / of * 100)) : 0}%`;
+  const lane = (share, fills) => share > 0 && (
+    <div style={{flex:share,height:h,background:"#2c2c2e",borderRadius:h/2,overflow:"hidden",display:"flex"}}>
+      {fills.map(([n, bg], i) => n > 0.005 && <div key={i} style={{width:pct(n, share),background:bg,height:"100%"}} />)}
+    </div>
+  );
+  const bar = (
+    <div style={{display:"flex",gap:3}}>
+      {lane(b.yours, [[b.youIn, LIME]])}
+      {lane(b.theirs, [[b.theyIn, BLUE], [b.fronted, HATCH]])}
+    </div>
+  );
+  if (compact) return <div style={style}>{bar}</div>;
+  const dot = c => <span style={{display:"inline-block",width:8,height:8,borderRadius:4,background:c,marginRight:6,flexShrink:0}} />;
+  return (
+    <div style={style}>
+      <div style={{display:"flex",gap:3,fontSize:11,color:"#8e8e93",marginBottom:5}}>
+        {b.yours > 0 && <span style={{flex:b.yours}}>You · {money(b.yours)}</span>}
+        {b.theirs > 0 && <span style={{flex:b.theirs,textAlign:b.yours > 0 ? "right" : "left"}}>{b.who} · {money(b.theirs)}</span>}
+      </div>
+      {bar}
+      <div style={{display:"flex",flexDirection:"column",gap:4,marginTop:9,fontSize:12}}>
+        {b.yours > 0 && (
+          <div style={{display:"flex",alignItems:"center",color:"#c7c7cc"}}>
+            {dot(LIME)}<span style={{flex:1}}>You</span>
+            <span style={{color:b.youLeft <= 0.005 ? "#30d158" : "#8e8e93"}}>
+              {b.billPaid ? "paid ✓" : b.youLeft <= 0.005 ? `${money(b.youIn)} set aside ✓` : `${money(b.youIn)} set aside · ${money(b.youLeft)} to go`}
+            </span>
+          </div>
+        )}
+        <div style={{display:"flex",alignItems:"center",color:"#c7c7cc"}}>
+          {dot(BLUE)}<span style={{flex:1}}>{b.who}</span>
+          <span style={{color:b.theyLeft <= 0.005 ? "#30d158" : "#8e8e93"}}>
+            {b.theyLeft <= 0.005 ? `${money(b.theyIn)} sent ✓` : `${money(b.theyIn)} sent · ${money(b.theyLeft)} left`}
+          </span>
+        </div>
+        {b.fronted > 0.005 && (
+          <div style={{display:"flex",alignItems:"center",color:BLUE}}>
+            <span style={{display:"inline-block",width:8,height:8,borderRadius:2,background:HATCH,border:`1px solid ${BLUE}88`,marginRight:6,flexShrink:0}} />
+            <span style={{flex:1}}>You covered {b.who}'s part</span>
+            <span style={{fontWeight:700}}>{money(b.fronted)} owed</span>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function FlagTag({ env, style }) {
   if (env.flagAmount == null && !env.flagLabel) return null;
   return (
@@ -2950,6 +3011,22 @@ function PaidBillRow({ env, transactions, dataSince, onOpen }) {
         </div>
       </div>
 
+      {isShared(env) && (() => {
+        const b = shareBreakdown(env, key, transactions, dataSince);
+        if (!b) return null;
+        return (
+          <div style={{marginTop:10}}>
+            <SharedBar b={b} compact />
+            <div style={{display:"flex",justifyContent:"space-between",fontSize:11,color:"#8e8e93",marginTop:5}}>
+              <span>You {b.billPaid || b.youLeft <= 0.005 ? "✓" : `${money(b.youIn)} of ${money(b.yours)}`}</span>
+              <span style={{color:b.fronted > 0.005 ? "#64d2ff" : b.theyLeft <= 0.005 ? "#30d158" : "#8e8e93"}}>
+                {b.who} {b.theyLeft <= 0.005 ? "✓" : b.fronted > 0.005 ? `owes ${money(b.fronted)}` : `${money(b.theyIn)} of ${money(b.theirs)}`}
+              </span>
+            </div>
+          </div>
+        );
+      })()}
+
       {/* The envelope-wide flag — kept visible after payment, since a
           shared-bill reminder matters most once you've fronted the money. */}
       {(env.flagAmount != null || env.flagLabel) && (
@@ -3058,6 +3135,22 @@ function BillRow({ env, transactions, dataSince, onOpen, onMarkPaid }) {
           {env.flagAmount != null && <span style={{fontSize:12,fontWeight:700,color:"#64d2ff"}}>{money(env.flagAmount)}</span>}
         </div>
       )}
+
+      {isShared(env) && (() => {
+        const b = shareBreakdown(env, key, transactions, dataSince);
+        if (!b) return null;
+        return (
+          <div style={{marginTop:10}}>
+            <SharedBar b={b} compact />
+            <div style={{display:"flex",justifyContent:"space-between",fontSize:11,color:"#8e8e93",marginTop:5}}>
+              <span>You {b.billPaid || b.youLeft <= 0.005 ? "✓" : `${money(b.youIn)} of ${money(b.yours)}`}</span>
+              <span style={{color:b.fronted > 0.005 ? "#64d2ff" : b.theyLeft <= 0.005 ? "#30d158" : "#8e8e93"}}>
+                {b.who} {b.theyLeft <= 0.005 ? "✓" : b.fronted > 0.005 ? `owes ${money(b.fronted)}` : `${money(b.theyIn)} of ${money(b.theirs)}`}
+              </span>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Per-period reminder for this bill's current period — stays visible
           after payment, since that's the whole point (e.g. "Sydney owes $71"). */}
@@ -3503,7 +3596,8 @@ function EnvelopeDetail({ env, transactions, dataSince, onClose, onEdit, onDelet
       {/* Shared bill — this period's split, derived from what's been sent */}
       {isShared(env) && (() => {
         const sts = shareStatuses(env, transactions, dataSince);
-        const cur = sts[sts.length - 1];
+        // Show the oldest period that's actually owed; otherwise the latest.
+        const cur = sts.find(x => x.open && !x.pending) || sts[sts.length - 1];
         const owedNow = sts.filter(x => x.open && !x.pending).reduce((sum, x) => sum + x.remaining, 0);
         return (
           <div className="card" style={{padding:14,marginBottom:12,border:"1px solid #64d2ff22"}}>
@@ -3516,13 +3610,8 @@ function EnvelopeDetail({ env, transactions, dataSince, onClose, onEdit, onDelet
             </div>
             {cur && (
               <>
-                <div style={{height:6,background:"#2c2c2e",borderRadius:3,overflow:"hidden"}}>
-                  <div style={{height:"100%",width:`${Math.min(100, cur.owed ? cur.repaid / cur.owed * 100 : 0)}%`,background:"#64d2ff",borderRadius:3}} />
-                </div>
-                <div style={{display:"flex",justifyContent:"space-between",fontSize:11.5,color:"#8e8e93",marginTop:6}}>
-                  <span>{periodLabel(new Date(cur.key+"T00:00:00"))}: {money(cur.repaid)} of {money(cur.owed)} from {env.shared.who}</span>
-                  <span>{cur.settled ? "✓ covered" : cur.waived ? "waived" : `${money(cur.remaining)} to go`}</span>
-                </div>
+                <div style={{fontSize:11.5,color:"#8e8e93",marginBottom:8}}>{periodLabel(new Date(cur.key+"T00:00:00"))} · {money(targetAmount(env, cur.key))}</div>
+                <SharedBar b={shareBreakdown(env, cur.key, transactions, dataSince)} />
               </>
             )}
           </div>

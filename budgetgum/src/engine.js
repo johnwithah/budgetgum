@@ -1092,6 +1092,40 @@ export function shareStatuses(env, transactions, dataSince = null) {
     .sort((a, b) => (a.key < b.key ? -1 : 1));
 }
 
+// Who has put in what toward one period of a shared bill — the numbers behind
+// the split progress bar. Two lanes: yours and theirs.
+//
+//   theirs: what they've sent (split shares on this period), up to their share.
+//   yours:  once the bill is paid, your share is done by definition. Before
+//           that, it's what's set aside in the envelope that ISN'T their money
+//           (their "Adds to funding" shares already sit in `funded`).
+//           Only the active period has a live funded balance to read.
+//   fronted: the bill is paid and they haven't covered their part — that gap
+//           came out of your pocket, which is exactly what they owe you.
+export function shareBreakdown(env, key, transactions, dataSince = null) {
+  if (!isShared(env) || !key) return null;
+  const bill = round2(targetAmount(env, key));
+  const theirs = shareOf(env, key);
+  const yours = round2(Math.max(0, bill - theirs));
+  const theyIn = Math.min(theirs, sharePaid(env, key, transactions));
+  const hist = paymentHistory(env, transactions, 12, dataSince, [key]).find(p => p.key === key);
+  const billPaid = Boolean(hist?.paid);
+  let youIn;
+  if (billPaid) youIn = yours;
+  else if (key === periodKey(env, transactions, dataSince)) {
+    let theirFunded = 0;
+    for (const t of transactions) for (const a of allocationsOf(t))
+      if (a.envelopeId === env.id && a.periodKey === key && a.funds) theirFunded += a.amount || 0;
+    youIn = Math.min(yours, Math.max(0, round2((env.funded || 0) - theirFunded)));
+  } else youIn = 0;
+  const fronted = billPaid ? round2(Math.max(0, theirs - theyIn)) : 0;
+  return {
+    who: env.shared.who, bill, yours, theirs, billPaid,
+    youIn: round2(youIn), theyIn: round2(theyIn), fronted,
+    youLeft: round2(yours - youIn), theyLeft: round2(theirs - theyIn),
+  };
+}
+
 // Every open IOU and unpaid share across all envelopes — the home-screen
 // list. Money already owed comes first (oldest first), then shares that
 // simply aren't due yet.
