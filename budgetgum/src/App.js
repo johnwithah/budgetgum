@@ -12,6 +12,7 @@ import {
   safeToSpend, shortfall, upcomingLocks, buildAlerts, overdueInfo,
   matchEnvelope, normalizeMerchant,
   allocationsOf, splitsForEnvelope, matchSplit, incomeAmount,
+  owedToYou, owedStatus, oldestOpenOwedKey, noteActive, noteSummary,
   incomeByMonth, incomeBySource, incomeByWeek, incomeStats, incomeTransactions,
   money, daysBetween, DOW,
 } from "./engine";
@@ -170,6 +171,7 @@ export default function App() {
   const sts    = safeToSpend(envelopes, checkingBalance);
   const alerts = useMemo(() => buildAlerts(envelopes, transactions, checkingBalance, dataSince), [envelopes, transactions, checkingBalance, dataSince]);
   const locks  = useMemo(() => upcomingLocks(envelopes, transactions, 7, dataSince), [envelopes, transactions, dataSince]);
+  const owed   = useMemo(() => owedToYou(envelopes, transactions), [envelopes, transactions]);
   const bills  = envelopes.filter(e => isBill(e.type));
   const debts  = envelopes.filter(e => e.type === TYPES.DEBT);
   const goals  = envelopes.filter(e => e.type === TYPES.GOAL);
@@ -742,16 +744,28 @@ export default function App() {
   }
 
   // Per-period reminders (e.g. "Sydney owes $71") — keyed the same way as
-  // manualPaidPeriods, but carrying text instead of a boolean. Saving empty
-  // text removes the entry; a non-empty save preserves whatever `cleared`
-  // state was already there.
-  function setPeriodNote(env, key, text) {
+  // manualPaidPeriods. A note can carry free text, an IOU (`owedBy` +
+  // `owedAmount`, see owedStatus in engine.js), or both. Saving with neither
+  // removes the entry; a save preserves whatever `cleared` state was there,
+  // and `owedSince` stays put as long as the IOU does, so "days open" means
+  // days since you fronted the money, not since your last edit.
+  function setPeriodNote(env, key, draft) {
+    const d = typeof draft === "string" ? { text: draft } : draft;
     setEnvelopes(p => p.map(e => {
       if (e.id !== env.id) return e;
       const notes = { ...(e.periodNotes || {}) };
-      const trimmed = text.trim();
-      if (!trimmed) delete notes[key];
-      else notes[key] = { text: trimmed, cleared: notes[key]?.cleared || false };
+      const cur = notes[key] || {};
+      const text = (d.text || "").trim();
+      const owedAmount = Math.round((parseFloat(d.owedAmount) || 0) * 100) / 100;
+      const owedBy = (d.owedBy || "").trim();
+      if (!text && owedAmount <= 0) { delete notes[key]; return { ...e, periodNotes: notes }; }
+      const next = { text, cleared: cur.cleared || false };
+      if (owedAmount > 0) {
+        next.owedAmount = owedAmount;
+        next.owedBy = owedBy;
+        next.owedSince = cur.owedAmount > 0 && cur.owedSince ? cur.owedSince : new Date().toISOString().split("T")[0];
+      }
+      notes[key] = next;
       return { ...e, periodNotes: notes };
     }));
   }
@@ -1010,6 +1024,46 @@ export default function App() {
               </div>
               <span className="badge">{unmapped.length}</span>
             </button>
+          )}
+
+          {/* Owed to you — shares you fronted on bills. Each line goes away by
+              itself once the payback is split onto that bill (owedToYou). */}
+          {owed.length > 0 && (
+            <div style={{marginBottom:20}}>
+              <div className="sec">Owed to You</div>
+              <div className="card" style={{padding:"6px 16px",border:"1px solid #64d2ff33"}}>
+                {owed.map((o, i) => {
+                  const age = Math.max(0, daysBetween(new Date(o.since+"T00:00:00"), new Date()));
+                  const ageColor = age >= 30 ? "#ff375f" : age >= 14 ? "#ffd60a" : "#8e8e93";
+                  return (
+                    <button key={o.env.id+o.key} onClick={()=>setDetailEnv(o.env)}
+                      style={{display:"flex",alignItems:"center",gap:10,width:"100%",padding:"10px 0",background:"none",border:"none",
+                              borderBottom:owed.length > 1 ? "0.5px solid rgba(255,255,255,.07)" : "none",color:"#fff",fontFamily:"inherit",cursor:"pointer",textAlign:"left"}}>
+                      <EnvIcon env={o.env} size={26} radius={7} bg="transparent" />
+                      <div style={{flex:1,minWidth:0}}>
+                        <div style={{fontSize:14,fontWeight:500,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>
+                          {o.who || "Someone"} · {o.env.name}
+                        </div>
+                        <div style={{fontSize:12,color:"#8e8e93",marginTop:1}}>
+                          {periodLabel(new Date(o.key+"T00:00:00"))}
+                          {o.repaid > 0 && ` · ${money(o.repaid)} of ${money(o.owed)} back`}
+                        </div>
+                      </div>
+                      <div style={{textAlign:"right"}}>
+                        <div style={{fontSize:14,fontWeight:700,color:"#64d2ff"}}>{money(o.remaining)}</div>
+                        <div style={{fontSize:10.5,fontWeight:600,color:ageColor}}>{age === 0 ? "today" : `${age}d open`}</div>
+                      </div>
+                    </button>
+                  );
+                })}
+                {owed.length > 1 && (
+                  <div style={{display:"flex",justifyContent:"space-between",padding:"10px 0",fontSize:13}}>
+                    <span style={{color:"#8e8e93"}}>Total owed to you</span>
+                    <span style={{fontWeight:700,color:"#64d2ff"}}>{money(owed.reduce((sum, o) => sum + o.remaining, 0))}</span>
+                  </div>
+                )}
+              </div>
+            </div>
           )}
 
           {envelopes.length === 0 ? (
@@ -2850,7 +2904,6 @@ function PaidBillRow({ env, transactions, dataSince, onOpen }) {
   const manual = actual <= 0;   // paid via manual mark, no cleared transaction
   const hist = paymentHistory(env, transactions, 2, dataSince);
   const paidDate = hist.find(h => h.key === key)?.paidDate ?? hist[0]?.paidDate;
-  const periodNote = env.periodNotes?.[key];
 
   return (
     <button className="card row-tap" onClick={onOpen}
@@ -2869,13 +2922,24 @@ function PaidBillRow({ env, transactions, dataSince, onOpen }) {
         </div>
       </div>
 
-      {/* Per-period reminder — stays visible after the bill is paid, since
-          that's the whole point (e.g. "Sydney owes $71"). */}
-      {periodNote && !periodNote.cleared && (
+      {/* The envelope-wide flag — kept visible after payment, since a
+          shared-bill reminder matters most once you've fronted the money. */}
+      {(env.flagAmount != null || env.flagLabel) && (
         <div style={{marginTop:9,display:"flex",alignItems:"center",gap:6,
                      background:"#2c2c2e",borderRadius:8,padding:"6px 10px"}}>
           <span style={{fontSize:11}}>🔖</span>
-          <span style={{fontSize:11.5,color:"#8e8e93",flex:1}}>{periodNote.text}</span>
+          {env.flagLabel && <span style={{fontSize:11.5,color:"#8e8e93",flex:1}}>{env.flagLabel}</span>}
+          {env.flagAmount != null && <span style={{fontSize:12,fontWeight:700,color:"#64d2ff"}}>{money(env.flagAmount)}</span>}
+        </div>
+      )}
+
+      {/* Per-period reminder — stays visible after the bill is paid, since
+          that's the whole point (e.g. "Sydney owes $71"). */}
+      {noteActive(env, key, transactions) && (
+        <div style={{marginTop:9,display:"flex",alignItems:"center",gap:6,
+                     background:"#2c2c2e",borderRadius:8,padding:"6px 10px"}}>
+          <span style={{fontSize:11}}>{owedStatus(env, key, transactions) ? "🤝" : "🔖"}</span>
+          <span style={{fontSize:11.5,color:"#8e8e93",flex:1}}>{noteSummary(env, key, transactions)}</span>
         </div>
       )}
     </button>
@@ -2891,7 +2955,6 @@ function BillRow({ env, transactions, dataSince, onOpen, onMarkPaid }) {
   const amt = targetAmount(env, key);
   const actual = paidThisPeriod(env, transactions, dataSince);
   const overdue = paid ? null : overdueInfo(env, transactions, dataSince);
-  const periodNote = env.periodNotes?.[key];
   const urg = overdue ? "#ff375f" : days===null?"#8e8e93":days<=1?"#ff375f":days<=5?"#ffd60a":"#30d158";
   return (
     <div className="card" style={{padding:"13px 15px",opacity:paid?.55:1,
@@ -2959,7 +3022,7 @@ function BillRow({ env, transactions, dataSince, onOpen, onMarkPaid }) {
       })()}
 
       {/* Manual split reminder, if you've flagged one on this envelope */}
-      {(env.flagAmount != null || env.flagLabel) && !paid && (
+      {(env.flagAmount != null || env.flagLabel) && (
         <div style={{marginTop:9,display:"flex",alignItems:"center",gap:6,
                      background:"#2c2c2e",borderRadius:8,padding:"6px 10px"}}>
           <span style={{fontSize:11}}>🔖</span>
@@ -2970,11 +3033,11 @@ function BillRow({ env, transactions, dataSince, onOpen, onMarkPaid }) {
 
       {/* Per-period reminder for this bill's current period — stays visible
           after payment, since that's the whole point (e.g. "Sydney owes $71"). */}
-      {periodNote && !periodNote.cleared && (
+      {noteActive(env, key, transactions) && (
         <div style={{marginTop:9,display:"flex",alignItems:"center",gap:6,
                      background:"#2c2c2e",borderRadius:8,padding:"6px 10px"}}>
-          <span style={{fontSize:11}}>🔖</span>
-          <span style={{fontSize:11.5,color:"#8e8e93",flex:1}}>{periodNote.text}</span>
+          <span style={{fontSize:11}}>{owedStatus(env, key, transactions) ? "🤝" : "🔖"}</span>
+          <span style={{fontSize:11.5,color:"#8e8e93",flex:1}}>{noteSummary(env, key, transactions)}</span>
         </div>
       )}
       {!paid && (
@@ -3315,7 +3378,7 @@ function EnvelopeDetail({ env, transactions, dataSince, onClose, onEdit, onDelet
   const [confirmDel, setConfirmDel] = useState(false);
   const [confirmArchive, setConfirmArchive] = useState(false);
   const [editingNoteKey, setEditingNoteKey] = useState(null);
-  const [noteDraft, setNoteDraft] = useState("");
+  const [noteDraft, setNoteDraft] = useState({ text: "", owedBy: "", owedAmount: "" });
   const [editingAmount, setEditingAmount] = useState(false);
   const [amountDraft, setAmountDraft] = useState("");
   const locked = isLocked(env, transactions, dataSince);
@@ -3332,8 +3395,12 @@ function EnvelopeDetail({ env, transactions, dataSince, onClose, onEdit, onDelet
   // Unresolved notes must stay visible even if their period has aged past the
   // normal lookback window — paymentHistory() folds these in as extra rows.
   const openNoteKeys = Object.entries(env.periodNotes || {})
-    .filter(([, v]) => v && v.text && !v.cleared)
+    .filter(([k]) => noteActive(env, k, transactions))
     .map(([k]) => k);
+  // Whoever you last fronted money for on this bill — pre-filled, since it's
+  // almost always the same roommate.
+  const lastOwedBy = Object.entries(env.periodNotes || {})
+    .filter(([, v]) => v?.owedBy).sort(([a], [b]) => (a < b ? 1 : -1))[0]?.[1]?.owedBy || "";
 
   return (
     <Sheet onClose={onClose} title={null}>
@@ -3632,27 +3699,43 @@ function EnvelopeDetail({ env, transactions, dataSince, onClose, onEdit, onDelet
 
                 {/* Per-period reminder — "Sydney owes $71" — persists across paid state */}
                 {editingNote ? (
-                  <div style={{display:"flex",gap:6,marginTop:9}}>
-                    <input className="in" autoFocus value={noteDraft} onChange={e=>setNoteDraft(e.target.value)}
-                      placeholder="e.g. Sydney owes $71" style={{flex:1,fontSize:12.5,padding:"7px 10px"}} />
-                    <button className="btn-mini" style={{flex:"none",padding:"7px 12px",fontSize:12}}
-                      onClick={()=>{ onSetPeriodNote(env, p.key, noteDraft); setEditingNoteKey(null); }}>Save</button>
-                    <button className="btn-mini" style={{flex:"none",padding:"7px 12px",fontSize:12,color:"#8e8e93"}}
-                      onClick={()=>setEditingNoteKey(null)}>Cancel</button>
+                  <div style={{marginTop:9,background:"#2c2c2e",borderRadius:10,padding:9}}>
+                    <div style={{fontSize:11,color:"#8e8e93",marginBottom:6}}>Covered someone's share? They'll show on Home until it's paid back.</div>
+                    <div style={{display:"flex",gap:6,marginBottom:6}}>
+                      <input className="in" value={noteDraft.owedBy} onChange={e=>setNoteDraft({...noteDraft, owedBy:e.target.value})}
+                        placeholder="Who owes you" style={{flex:1,minWidth:0,fontSize:12.5,padding:"7px 10px"}} />
+                      <input className="in" type="number" inputMode="decimal" min="0" step="0.01" value={noteDraft.owedAmount}
+                        onChange={e=>setNoteDraft({...noteDraft, owedAmount:e.target.value})}
+                        placeholder="$ owed" style={{width:92,flex:"none",fontSize:12.5,padding:"7px 10px"}} />
+                    </div>
+                    <input className="in" value={noteDraft.text} onChange={e=>setNoteDraft({...noteDraft, text:e.target.value})}
+                      placeholder="Note (optional)" style={{width:"100%",boxSizing:"border-box",fontSize:12.5,padding:"7px 10px",marginBottom:6}} />
+                    <div style={{display:"flex",gap:6}}>
+                      <button className="btn-mini" style={{flex:"none",padding:"7px 12px",fontSize:12}}
+                        onClick={()=>{ onSetPeriodNote(env, p.key, noteDraft); setEditingNoteKey(null); }}>Save</button>
+                      <button className="btn-mini" style={{flex:"none",padding:"7px 12px",fontSize:12,color:"#8e8e93"}}
+                        onClick={()=>setEditingNoteKey(null)}>Cancel</button>
+                    </div>
                   </div>
-                ) : note && note.text ? (
+                ) : note && (note.text || note.owedAmount > 0) ? (() => {
+                  const iou = owedStatus(env, p.key, transactions);
+                  const done = note.cleared || iou?.settled;
+                  return (
                   <div style={{display:"flex",alignItems:"center",gap:6,marginTop:9,background:"#2c2c2e",borderRadius:8,padding:"6px 10px"}}>
-                    <span style={{fontSize:11}}>🔖</span>
-                    <span style={{fontSize:12,flex:1,minWidth:0,color:note.cleared?"#636366":"#c7c7cc",
-                      textDecoration:note.cleared?"line-through":"none"}}>{note.text}</span>
+                    <span style={{fontSize:11}}>{iou ? "🤝" : "🔖"}</span>
+                    <span style={{fontSize:12,flex:1,minWidth:0,color:done?"#636366":"#c7c7cc",
+                      textDecoration:note.cleared?"line-through":"none"}}>{noteSummary(env, p.key, transactions)}</span>
                     <button className="link" style={{fontSize:11}}
-                      onClick={()=>{ setEditingNoteKey(p.key); setNoteDraft(note.text); }}>Edit</button>
-                    <button className="link" style={{fontSize:11}}
-                      onClick={()=>onTogglePeriodNoteCleared(env, p.key)}>{note.cleared?"Reopen":"Clear"}</button>
+                      onClick={()=>{ setEditingNoteKey(p.key); setNoteDraft({ text: note.text || "", owedBy: note.owedBy || "", owedAmount: note.owedAmount > 0 ? String(note.owedAmount) : "" }); }}>Edit</button>
+                    {!(iou?.settled && !note.cleared) && (
+                      <button className="link" style={{fontSize:11}}
+                        onClick={()=>onTogglePeriodNoteCleared(env, p.key)}>{note.cleared?"Reopen":"Clear"}</button>
+                    )}
                   </div>
-                ) : (
+                  );
+                })() : (
                   <button className="link" style={{fontSize:11,marginTop:7}}
-                    onClick={()=>{ setEditingNoteKey(p.key); setNoteDraft(""); }}>+ Note</button>
+                    onClick={()=>{ setEditingNoteKey(p.key); setNoteDraft({ text: "", owedBy: lastOwedBy, owedAmount: "" }); }}>+ Note or IOU</button>
                 )}
               </div>
               );
@@ -3746,7 +3829,7 @@ function fmtDay(iso) {
 function ArchivedEnvelopeDetail({ env, transactions, onClose, onRestore, onDelete }) {
   const [confirmDel, setConfirmDel] = useState(false);
   const notes = Object.entries(env.periodNotes || {})
-    .filter(([, v]) => v && v.text)
+    .filter(([, v]) => v && (v.text || v.owedAmount > 0))
     .sort(([a], [b]) => (a < b ? 1 : -1));
   const mine = transactions.filter(t => t.envelopeId === env.id);
   const paidTotal = mine.filter(t => t.amount > 0).reduce((s, t) => s + t.amount, 0);
@@ -3809,7 +3892,7 @@ function ArchivedEnvelopeDetail({ env, transactions, onClose, onRestore, onDelet
               <div key={key} className="row">
                 <span style={{fontSize:11}}>🔖</span>
                 <div style={{flex:1,minWidth:0,fontSize:13,color:n.cleared?"#636366":"#c7c7cc",
-                  textDecoration:n.cleared?"line-through":"none"}}>{n.text}</div>
+                  textDecoration:n.cleared?"line-through":"none"}}>{noteSummary(env, key, transactions)}</div>
                 <div style={{fontSize:11.5,color:"#636366"}}>{fmtDay(key)}</div>
               </div>
             ))}
@@ -3902,18 +3985,38 @@ function SplitSheet({ tx, envelopes, transactions, dataSince, onSave, onClose })
   const remaining = Math.round((total - allocated) * 100) / 100;
   const over = remaining < -0.005;
 
+  // IOUs are judged without this deposit's own shares, so re-splitting it
+  // doesn't see the debt it already paid down as settled.
+  const otherTx = useMemo(() => transactions.filter(t => t.id !== tx.id), [transactions, tx.id]);
+  const iouFor = env => {
+    const key = oldestOpenOwedKey(env, otherTx);
+    return key ? owedStatus(env, key, otherTx) : null;
+  };
+
   function toggleBill(env) {
     if (rows.some(r => r.envelopeId === env.id)) {
       setRows(rows.filter(r => r.envelopeId !== env.id));
       return;
     }
-    const p = periodFor(env);
+    // Someone owes you on this bill? Then this is almost certainly them paying
+    // it back: aim the share at that IOU's period, so it settles the IOU on
+    // Home instead of pre-funding next month's bill.
+    const iou = iouFor(env);
+    const p = iou ? periodInfo(env, iou.key) : periodFor(env);
+    const left = Math.max(0, remaining);
+    const amt = iou ? Math.min(left, iou.remaining) : left;
     setRows([...rows, {
       envelopeId: env.id,
-      amount: remaining > 0 ? String(remaining) : "",
+      amount: amt > 0 ? String(Math.round(amt * 100) / 100) : "",
       funds: !p.paid,
       periodKey: p.key,
     }]);
+  }
+
+  // Flip a share between "pays back the IOU" and "counts toward the current bill".
+  function retarget(env, toKey) {
+    const p = periodInfo(env, toKey);
+    update(env.id, { periodKey: p.key, funds: !p.paid });
   }
   const update = (id, patch) => setRows(rows.map(r => r.envelopeId === id ? { ...r, ...patch } : r));
 
@@ -3923,9 +4026,12 @@ function SplitSheet({ tx, envelopes, transactions, dataSince, onSave, onClose })
   function periodFor(env) {
     const due = periodDueFor(env, tx.date);
     const key = due ? due.toISOString().split("T")[0] : periodKey(env, transactions, dataSince);
-    const hist = paymentHistory(env, transactions, 12, dataSince).find(p => p.key === key);
+    return { ...periodInfo(env, key), due: due || activeDueDate(env, transactions, dataSince) };
+  }
+  function periodInfo(env, key) {
+    const hist = paymentHistory(env, transactions, 24, dataSince, [key]).find(p => p.key === key);
     const paid = Boolean(hist?.paid) || (env.manualPaidPeriods || []).includes(key) || env.manualPaidPeriod === key;
-    return { key, due: due || activeDueDate(env, transactions, dataSince), paid };
+    return { key, due: new Date(key + "T00:00:00"), paid };
   }
 
   return (
@@ -3938,8 +4044,11 @@ function SplitSheet({ tx, envelopes, transactions, dataSince, onSave, onClose })
       <div style={{display:"flex",flexDirection:"column",gap:7,marginBottom:12}}>
         {bills.map(env => {
           const row = rows.find(r => r.envelopeId === env.id);
-          const { key, due, paid } = periodFor(env);
+          const current = periodFor(env);
+          const iou = iouFor(env);
+          const { key, due, paid } = row ? { ...periodInfo(env, row.periodKey), due: row.periodKey === current.key ? current.due : new Date(row.periodKey + "T00:00:00") } : current;
           const amt = targetAmount(env, key);
+          const onIou = row && iou && row.periodKey === iou.key;
           return (
             <div key={env.id} style={{background:row?"#c5f13512":"#2c2c2e",border:row?"1px solid #c5f13566":"1px solid transparent",borderRadius:13,padding:"11px 13px"}}>
               <button onClick={()=>toggleBill(env)}
@@ -3966,6 +4075,15 @@ function SplitSheet({ tx, envelopes, transactions, dataSince, onSave, onClose })
                     {row.funds ? "Adds to funding" : "Record only"}
                   </button>
                 </div>
+              )}
+              {row && iou && iou.key !== current.key && (
+                <button onClick={()=>retarget(env, onIou ? current.key : iou.key)}
+                  style={{marginTop:7,width:"100%",background:onIou?"#64d2ff1f":"#3a3a3c",color:onIou?"#64d2ff":"#aeaeb2",border:"none",borderRadius:9,
+                          padding:"8px 10px",fontSize:12,fontWeight:600,cursor:"pointer",fontFamily:"inherit",textAlign:"left"}}>
+                  {onIou
+                    ? `🤝 Pays back ${iou.who || "IOU"} · ${periodLabel(new Date(iou.key+"T00:00:00"))} (${money(iou.remaining)} owed) — tap for ${periodLabel(current.due)} bill`
+                    : `Counts toward ${periodLabel(current.due)} — tap to pay back ${iou.who || "IOU"}'s ${money(iou.remaining)}`}
+                </button>
               )}
             </div>
           );

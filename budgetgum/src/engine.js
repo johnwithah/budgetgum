@@ -988,6 +988,84 @@ export function splitsForEnvelope(env, transactions) {
   return out.sort((a, b) => (a.tx.date < b.tx.date ? 1 : -1));
 }
 
+// ── Owed to you ───────────────────────────────────────────────────────────────
+// You covered someone's share of a bill ("Sydney owes $650 for December rent").
+// That IOU lives on the bill's per-period note: `owedBy`, `owedAmount`,
+// `owedSince`. What's still outstanding is DERIVED: the IOU minus every split
+// share that landed on the same envelope and the same period. So when Sydney's
+// transfer arrives and you split it onto December rent, the IOU shrinks — or
+// vanishes — without anyone having to remember to tick it off. A manual
+// "Clear" on the note still works, for an IOU you forgave or settled in cash.
+export function repaidForPeriod(env, key, transactions) {
+  let sum = 0;
+  for (const t of transactions) {
+    for (const a of allocationsOf(t)) {
+      if (a.envelopeId === env.id && a.periodKey === key) sum += a.amount || 0;
+    }
+  }
+  return Math.round(sum * 100) / 100;
+}
+
+// One IOU's live status, or null if this note isn't an IOU.
+export function owedStatus(env, key, transactions) {
+  const n = env.periodNotes?.[key];
+  if (!n || !(n.owedAmount > 0)) return null;
+  const repaid = repaidForPeriod(env, key, transactions);
+  const remaining = Math.max(0, Math.round((n.owedAmount - repaid) * 100) / 100);
+  return {
+    env, key, who: n.owedBy || "", owed: n.owedAmount, repaid, remaining,
+    since: n.owedSince || key,
+    settled: remaining <= 0.005,
+    cleared: Boolean(n.cleared),
+    open: remaining > 0.005 && !n.cleared,
+  };
+}
+
+// Every open IOU across all envelopes, oldest first — the home-screen list.
+export function owedToYou(envelopes, transactions) {
+  const out = [];
+  for (const env of envelopes) {
+    for (const key of Object.keys(env.periodNotes || {})) {
+      const s = owedStatus(env, key, transactions);
+      if (s && s.open) out.push(s);
+    }
+  }
+  return out.sort((a, b) => (a.since < b.since ? -1 : 1));
+}
+
+// The period key of this envelope's oldest open IOU, if any — so a payback
+// split onto the bill applies to the debt instead of next month's bill.
+export function oldestOpenOwedKey(env, transactions) {
+  const keys = Object.keys(env.periodNotes || {})
+    .filter(k => owedStatus(env, k, transactions)?.open)
+    .sort();
+  return keys[0] || null;
+}
+
+// Should this note still surface as a reminder? An IOU stays up until it's
+// paid back (or you clear it by hand); a plain note until you clear it.
+export function noteActive(env, key, transactions) {
+  const n = env.periodNotes?.[key];
+  if (!n || n.cleared) return false;
+  const s = owedStatus(env, key, transactions);
+  return s ? s.open : Boolean(n.text);
+}
+
+// The one-line human version of a period note: "Sydney owes $650 · $200 back".
+export function noteSummary(env, key, transactions) {
+  const n = env.periodNotes?.[key];
+  if (!n) return "";
+  const s = owedStatus(env, key, transactions);
+  let iou = "";
+  if (s) {
+    const who = s.who || "Someone";
+    iou = s.settled
+      ? `${who} paid back ${money(s.owed)} ✓`
+      : `${who} owes ${money(s.remaining)}${s.repaid > 0 ? ` (of ${money(s.owed)})` : ""}`;
+  }
+  return [iou, n.text].filter(Boolean).join(" · ");
+}
+
 // Credits you've asked to split before (e.g. "apple cash") go to the sort queue
 // instead of straight to income. Checked against credits only — a payment YOU
 // send through Apple Cash must never look like a bill payment.
