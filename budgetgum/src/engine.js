@@ -1024,25 +1024,122 @@ export function owedStatus(env, key, transactions) {
   };
 }
 
-// Every open IOU across all envelopes, oldest first — the home-screen list.
-export function owedToYou(envelopes, transactions) {
+// ── Shared bills ──────────────────────────────────────────────────────────────
+// A recurring bill split with someone on a standing basis ("rent: Sydney pays
+// 50%"). `env.shared = { who, mode: "percent" | "amount", value, since }`.
+// Nothing about her share is stored per month — it's all derived:
+//
+//   her share  = value% of that period's bill (or a fixed amount)
+//   she's paid = every split share on this envelope + period (no IOU flag
+//                needed: on a shared bill, money she sends IS her share)
+//   she owes   = share − paid
+//
+// `since` is the first period the arrangement applies to, so turning it on
+// doesn't invent debts for months that were settled some other way.
+// `env.shareWaived` lists periods you've let go (paid in cash, forgiven).
+const round2 = n => Math.round(n * 100) / 100;
+
+export const isShared = env =>
+  env.type === TYPES.RECURRING && Boolean(env.shared?.who) && env.shared.value > 0;
+
+export function shareOf(env, key) {
+  if (!isShared(env)) return 0;
+  const bill = targetAmount(env, key);
+  if (env.shared.mode === "amount") return round2(bill > 0 ? Math.min(env.shared.value, bill) : env.shared.value);
+  return round2(bill * env.shared.value / 100);
+}
+
+export function sharePaid(env, key, transactions) {
+  let sum = 0;
+  for (const t of transactions) {
+    for (const a of allocationsOf(t)) {
+      if (a.envelopeId === env.id && a.periodKey === key) sum += a.amount || 0;
+    }
+  }
+  return round2(sum);
+}
+
+// Does the shared arrangement cover this period? (Manual IOUs on these
+// periods are ignored — the share already accounts for that money.)
+export const shareCovers = (env, key) =>
+  isShared(env) && (!env.shared.since || key >= env.shared.since);
+
+// Every period of a shared bill where the other person still has money left
+// to send, oldest first. `pending` = the bill isn't due or paid yet, so it's
+// not late, just not in yet. Once the bill is paid or its due date passes,
+// whatever's left is money owed to you.
+export function shareStatuses(env, transactions, dataSince = null) {
+  if (!isShared(env)) return [];
+  const active = periodKey(env, transactions, dataSince);
+  const today = startOfDay();
+  return paymentHistory(env, transactions, 12, dataSince, active ? [active] : [])
+    // Periods already due, plus the active one (which may be coming up) —
+    // never a future month that hasn't started to matter yet.
+    .filter(p => !p.noData && shareCovers(env, p.key) && (p.dueDate <= today || p.key === active))
+    .map(p => {
+      const owed = shareOf(env, p.key);
+      const repaid = sharePaid(env, p.key, transactions);
+      const remaining = Math.max(0, round2(owed - repaid));
+      const waived = (env.shareWaived || []).includes(p.key);
+      return {
+        env, key: p.key, who: env.shared.who, owed, repaid, remaining, since: p.key,
+        kind: "share", billPaid: p.paid, waived,
+        pending: !p.paid && p.dueDate >= today,
+        settled: remaining <= 0.005,
+        open: remaining > 0.005 && !waived,
+      };
+    })
+    .sort((a, b) => (a.key < b.key ? -1 : 1));
+}
+
+// Every open IOU and unpaid share across all envelopes — the home-screen
+// list. Money already owed comes first (oldest first), then shares that
+// simply aren't due yet.
+export function owedToYou(envelopes, transactions, dataSince = null) {
   const out = [];
   for (const env of envelopes) {
     for (const key of Object.keys(env.periodNotes || {})) {
+      if (shareCovers(env, key)) continue;
       const s = owedStatus(env, key, transactions);
       if (s && s.open) out.push(s);
     }
+    out.push(...shareStatuses(env, transactions, dataSince).filter(s => s.open));
   }
-  return out.sort((a, b) => (a.since < b.since ? -1 : 1));
+  return out.sort((a, b) =>
+    Boolean(a.pending) - Boolean(b.pending) || (a.since < b.since ? -1 : a.since > b.since ? 1 : 0));
 }
 
-// The period key of this envelope's oldest open IOU, if any — so a payback
-// split onto the bill applies to the debt instead of next month's bill.
-export function oldestOpenOwedKey(env, transactions) {
-  const keys = Object.keys(env.periodNotes || {})
+// What a payback split onto this bill should most likely go toward: the
+// oldest unpaid share (shared bill) or oldest open IOU. Null if neither.
+export function oldestOpenOwed(env, transactions, dataSince = null) {
+  if (isShared(env)) return shareStatuses(env, transactions, dataSince).find(s => s.open) || null;
+  const key = Object.keys(env.periodNotes || {})
     .filter(k => owedStatus(env, k, transactions)?.open)
-    .sort();
-  return keys[0] || null;
+    .sort()[0];
+  return key ? owedStatus(env, key, transactions) : null;
+}
+
+// A deposit that looks like a roommate's transfer (it matches a shared bill's
+// learned split patterns): pre-fill the split, oldest unpaid share first,
+// so confirming it is one tap. Anything left over stays income.
+export function suggestShareSplit(tx, envelopes, transactions, dataSince = null) {
+  if (tx.amount > 0) return null;
+  const norm = normalizeMerchant(tx.desc);
+  if (!norm) return null;
+  const others = transactions.filter(t => t.id !== tx.id);
+  const open = envelopes
+    .filter(e => isShared(e) && (e.splitPatterns || []).some(p => norm.includes(p)))
+    .flatMap(e => shareStatuses(e, others, dataSince).filter(s => s.open))
+    .sort((a, b) => Boolean(a.pending) - Boolean(b.pending) || (a.key < b.key ? -1 : 1));
+  let left = round2(Math.abs(tx.amount));
+  const allocations = [];
+  for (const s of open) {
+    if (left <= 0.005) break;
+    const amount = round2(Math.min(left, s.remaining));
+    allocations.push({ envelopeId: s.env.id, amount, funds: !s.billPaid, periodKey: s.key, who: s.who });
+    left = round2(left - amount);
+  }
+  return allocations.length ? { allocations, leftover: left } : null;
 }
 
 // Should this note still surface as a reminder? An IOU stays up until it's
@@ -1050,6 +1147,7 @@ export function oldestOpenOwedKey(env, transactions) {
 export function noteActive(env, key, transactions) {
   const n = env.periodNotes?.[key];
   if (!n || n.cleared) return false;
+  if (shareCovers(env, key)) return Boolean(n.text);
   const s = owedStatus(env, key, transactions);
   return s ? s.open : Boolean(n.text);
 }
@@ -1058,7 +1156,7 @@ export function noteActive(env, key, transactions) {
 export function noteSummary(env, key, transactions) {
   const n = env.periodNotes?.[key];
   if (!n) return "";
-  const s = owedStatus(env, key, transactions);
+  const s = shareCovers(env, key) ? null : owedStatus(env, key, transactions);
   let iou = "";
   if (s) {
     const who = s.who || "Someone";

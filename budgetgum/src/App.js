@@ -12,7 +12,8 @@ import {
   safeToSpend, shortfall, upcomingLocks, buildAlerts, overdueInfo,
   matchEnvelope, normalizeMerchant,
   allocationsOf, splitsForEnvelope, matchSplit, incomeAmount,
-  owedToYou, owedStatus, oldestOpenOwedKey, noteActive, noteSummary,
+  owedToYou, owedStatus, oldestOpenOwed, noteActive, noteSummary,
+  isShared, shareCovers, shareStatuses, suggestShareSplit,
   incomeByMonth, incomeBySource, incomeByWeek, incomeStats, incomeTransactions,
   money, daysBetween, DOW,
 } from "./engine";
@@ -171,7 +172,7 @@ export default function App() {
   const sts    = safeToSpend(envelopes, checkingBalance);
   const alerts = useMemo(() => buildAlerts(envelopes, transactions, checkingBalance, dataSince), [envelopes, transactions, checkingBalance, dataSince]);
   const locks  = useMemo(() => upcomingLocks(envelopes, transactions, 7, dataSince), [envelopes, transactions, dataSince]);
-  const owed   = useMemo(() => owedToYou(envelopes, transactions), [envelopes, transactions]);
+  const owed   = useMemo(() => owedToYou(envelopes, transactions, dataSince), [envelopes, transactions, dataSince]);
   const bills  = envelopes.filter(e => isBill(e.type));
   const debts  = envelopes.filter(e => e.type === TYPES.DEBT);
   const goals  = envelopes.filter(e => e.type === TYPES.GOAL);
@@ -549,9 +550,16 @@ export default function App() {
     showToast(`Released ${money(take)}`);
   }
 
+  // A shared bill starts counting from the period that's active when you turn
+  // it on — earlier months were settled however they were settled.
+  function stampShareSince(next) {
+    if (!next.shared || next.shared.since) return next;
+    return { ...next, shared: { ...next.shared, since: periodKey(next, transactions, dataSince) || null } };
+  }
+
   function saveEnvelope(data) {
     if (data.id) {
-      setEnvelopes(p => p.map(e => e.id === data.id ? { ...e, ...data } : e));
+      setEnvelopes(p => p.map(e => e.id === data.id ? stampShareSince({ ...e, ...data }) : e));
       showToast("Envelope updated");
     } else {
       // createdAt is the floor for "was this period missed?" — a bill added
@@ -562,7 +570,7 @@ export default function App() {
         created.originalBalance = data.currentBalance;
         created.startDate = new Date().toISOString().split("T")[0];
       }
-      setEnvelopes(p => [...p, created]);
+      setEnvelopes(p => [...p, stampShareSince(created)]);
       showToast("Envelope created");
     }
     setEditEnv(null);
@@ -767,6 +775,16 @@ export default function App() {
       }
       notes[key] = next;
       return { ...e, periodNotes: notes };
+    }));
+  }
+
+  // Let one period of a shared bill go (paid in cash, forgiven) — it stops
+  // counting as owed. Toggling again brings it back.
+  function toggleShareWaived(env, key) {
+    setEnvelopes(p => p.map(e => {
+      if (e.id !== env.id) return e;
+      const cur = e.shareWaived || [];
+      return { ...e, shareWaived: cur.includes(key) ? cur.filter(k => k !== key) : [...cur, key] };
     }));
   }
 
@@ -1033,8 +1051,13 @@ export default function App() {
               <div className="sec">Owed to You</div>
               <div className="card" style={{padding:"6px 16px",border:"1px solid #64d2ff33"}}>
                 {owed.map((o, i) => {
-                  const age = Math.max(0, daysBetween(new Date(o.since+"T00:00:00"), new Date()));
-                  const ageColor = age >= 30 ? "#ff375f" : age >= 14 ? "#ffd60a" : "#8e8e93";
+                  // Days since you fronted it (IOU) or since the bill came due
+                  // (share). A share that isn't due yet is just "pending".
+                  const diff = daysBetween(new Date(o.since+"T00:00:00"), new Date());
+                  const age = Math.max(0, diff);
+                  const ageColor = o.pending ? "#636366" : age >= 30 ? "#ff375f" : age >= 14 ? "#ffd60a" : "#8e8e93";
+                  const ageText = o.pending ? (diff >= 0 ? "due today" : `due in ${-diff}d`)
+                    : age === 0 ? "today" : `${age}d open`;
                   return (
                     <button key={o.env.id+o.key} onClick={()=>setDetailEnv(o.env)}
                       style={{display:"flex",alignItems:"center",gap:10,width:"100%",padding:"10px 0",background:"none",border:"none",
@@ -1046,19 +1069,21 @@ export default function App() {
                         </div>
                         <div style={{fontSize:12,color:"#8e8e93",marginTop:1}}>
                           {periodLabel(new Date(o.key+"T00:00:00"))}
-                          {o.repaid > 0 && ` · ${money(o.repaid)} of ${money(o.owed)} back`}
+                          {o.kind === "share"
+                            ? ` · ${money(o.repaid)} of ${money(o.owed)} ${o.pending ? "in" : "paid"}`
+                            : o.repaid > 0 && ` · ${money(o.repaid)} of ${money(o.owed)} back`}
                         </div>
                       </div>
                       <div style={{textAlign:"right"}}>
-                        <div style={{fontSize:14,fontWeight:700,color:"#64d2ff"}}>{money(o.remaining)}</div>
-                        <div style={{fontSize:10.5,fontWeight:600,color:ageColor}}>{age === 0 ? "today" : `${age}d open`}</div>
+                        <div style={{fontSize:14,fontWeight:700,color:o.pending?"#8e8e93":"#64d2ff"}}>{money(o.remaining)}</div>
+                        <div style={{fontSize:10.5,fontWeight:600,color:ageColor}}>{ageText}</div>
                       </div>
                     </button>
                   );
                 })}
                 {owed.length > 1 && (
                   <div style={{display:"flex",justifyContent:"space-between",padding:"10px 0",fontSize:13}}>
-                    <span style={{color:"#8e8e93"}}>Total owed to you</span>
+                    <span style={{color:"#8e8e93"}}>Total still to come in</span>
                     <span style={{fontWeight:700,color:"#64d2ff"}}>{money(owed.reduce((sum, o) => sum + o.remaining, 0))}</span>
                   </div>
                 )}
@@ -1384,6 +1409,7 @@ export default function App() {
                       onUnmarkPeriod={unmarkPaid}
                       onSetPeriodNote={setPeriodNote}
                       onTogglePeriodNoteCleared={togglePeriodNoteCleared}
+                      onToggleShareWaived={toggleShareWaived}
                       onSetPeriodAmount={setPeriodAmount}
                       onUpdateAmount={updateBillAmount}
                       onToggleAutoAmount={toggleAutoAmount} />}
@@ -1391,8 +1417,9 @@ export default function App() {
                       onFund={a=>{fund(fundEnv.id,a); setFundEnv(null);}}
                       onUnfund={a=>{unfund(fundEnv.id,a); setFundEnv(null);}}
                       onClose={()=>setFundEnv(null)} />}
-      {mapTx     && <AssignSheet tx={mapTx} envelopes={envelopes}
+      {mapTx     && <AssignSheet tx={mapTx} envelopes={envelopes} transactions={transactions} dataSince={dataSince}
                       onAssign={assignTx}
+                      onConfirmSplit={allocs => splitCredit(mapTx, allocs.map(({ who, ...a }) => a), true)}
                       onSplit={()=>{ setSplitTx(mapTx); setMapTx(null); }}
                       onSkip={()=>{
                         // A skipped credit is income — keep it in the record so
@@ -2938,7 +2965,7 @@ function PaidBillRow({ env, transactions, dataSince, onOpen }) {
       {noteActive(env, key, transactions) && (
         <div style={{marginTop:9,display:"flex",alignItems:"center",gap:6,
                      background:"#2c2c2e",borderRadius:8,padding:"6px 10px"}}>
-          <span style={{fontSize:11}}>{owedStatus(env, key, transactions) ? "🤝" : "🔖"}</span>
+          <span style={{fontSize:11}}>{!shareCovers(env, key) && owedStatus(env, key, transactions) ? "🤝" : "🔖"}</span>
           <span style={{fontSize:11.5,color:"#8e8e93",flex:1}}>{noteSummary(env, key, transactions)}</span>
         </div>
       )}
@@ -3036,7 +3063,7 @@ function BillRow({ env, transactions, dataSince, onOpen, onMarkPaid }) {
       {noteActive(env, key, transactions) && (
         <div style={{marginTop:9,display:"flex",alignItems:"center",gap:6,
                      background:"#2c2c2e",borderRadius:8,padding:"6px 10px"}}>
-          <span style={{fontSize:11}}>{owedStatus(env, key, transactions) ? "🤝" : "🔖"}</span>
+          <span style={{fontSize:11}}>{!shareCovers(env, key) && owedStatus(env, key, transactions) ? "🤝" : "🔖"}</span>
           <span style={{fontSize:11.5,color:"#8e8e93",flex:1}}>{noteSummary(env, key, transactions)}</span>
         </div>
       )}
@@ -3174,6 +3201,8 @@ function EnvelopeForm({ initial, onSave, onCancel }) {
     id: initial.id, matchPatterns: initial.matchPatterns || [],
     website: initial.website || "", logoUrl: initial.logoUrl || "",
     note: initial.note || "", flagLabel: initial.flagLabel || "", flagAmount: initial.flagAmount ?? "",
+    sharedOn: Boolean(initial.shared), sharedWho: initial.shared?.who || "",
+    sharedMode: initial.shared?.mode || "percent", sharedValue: initial.shared?.value ?? "",
   });
   const set = (k,v) => setF(p => ({...p,[k]:v}));
   const bill = isBill(f.type);
@@ -3188,7 +3217,14 @@ function EnvelopeForm({ initial, onSave, onCancel }) {
 
   function save() {
     if (!f.name.trim()) return;
-    onSave({ ...f, name: f.name.trim(), website: f.website.trim(),
+    const shareValue = parseFloat(f.sharedValue) || 0;
+    const shared = f.type === TYPES.RECURRING && f.sharedOn && f.sharedWho.trim() && shareValue > 0
+      ? { who: f.sharedWho.trim(), mode: f.sharedMode, value: shareValue,
+          // keep the start period unless the arrangement itself changed
+          since: initial.shared && initial.shared.who === f.sharedWho.trim() ? initial.shared.since : undefined }
+      : null;
+    const { sharedOn, sharedWho, sharedMode, sharedValue, ...rest } = f;
+    onSave({ ...rest, shared, name: f.name.trim(), website: f.website.trim(),
       note: f.note.trim(), flagLabel: f.flagLabel.trim(),
       flagAmount: f.flagAmount === "" ? null : (parseFloat(f.flagAmount) || 0),
       monthlyBudget: parseFloat(f.monthlyBudget)||0, billAmount: parseFloat(f.billAmount)||0,
@@ -3318,6 +3354,54 @@ function EnvelopeForm({ initial, onSave, onCancel }) {
         </>
       )}
 
+      {/* Shared bill — someone pays part of this every period (a roommate's half
+          of the rent). Her share and what she still owes are derived each
+          month from the transfers you split onto it; see shareStatuses. */}
+      {f.type === TYPES.RECURRING && (
+        <div style={{background:"#2c2c2e",borderRadius:12,padding:"13px 15px",marginTop:12}}>
+          <div style={{display:"flex",alignItems:"center",justifyContent:"space-between"}}>
+            <div style={{flex:1,paddingRight:12}}>
+              <div style={{fontSize:14,fontWeight:600}}>Shared bill</div>
+              <div style={{fontSize:11.5,color:"#8e8e93",marginTop:2,lineHeight:1.45}}>
+                Someone pays part of this every time. What they still owe shows on Home.
+              </div>
+            </div>
+            <button onClick={()=>set("sharedOn",!f.sharedOn)}
+              style={{width:50,height:30,borderRadius:15,background:f.sharedOn?"#30d158":"#48484a",border:"none",position:"relative",cursor:"pointer",flexShrink:0}}>
+              <div style={{position:"absolute",top:3,left:f.sharedOn?23:3,width:24,height:24,borderRadius:12,background:"#fff",transition:"left .18s"}}/>
+            </button>
+          </div>
+          {f.sharedOn && (
+            <div style={{marginTop:12,paddingTop:12,borderTop:".5px solid rgba(255,255,255,.09)"}}>
+              <input className="in" value={f.sharedWho} onChange={e=>set("sharedWho",e.target.value)}
+                placeholder="Who shares it (e.g. Sydney)" autoCapitalize="words" style={{marginBottom:8}} />
+              <div style={{display:"flex",gap:8,alignItems:"center"}}>
+                <div style={{display:"flex",gap:4,flex:"none"}}>
+                  {[["percent","%"],["amount","$"]].map(([m,l])=>(
+                    <button key={m} onClick={()=>set("sharedMode",m)}
+                      style={{width:40,background:f.sharedMode===m?"#c5f135":"#3a3a3c",color:f.sharedMode===m?"#000":"#fff",
+                              border:"none",borderRadius:8,padding:"9px 0",fontSize:14,fontWeight:700,cursor:"pointer",fontFamily:"inherit"}}>{l}</button>
+                  ))}
+                </div>
+                <input className="in" type="number" inputMode="decimal" min="0" step="0.01" value={f.sharedValue}
+                  onChange={e=>set("sharedValue",e.target.value)}
+                  placeholder={f.sharedMode==="percent" ? "50" : "1000"} style={{flex:1}} />
+              </div>
+              {(() => {
+                const v = parseFloat(f.sharedValue) || 0, amt = parseFloat(f.billAmount) || 0;
+                if (!v || !amt) return null;
+                const theirs = f.sharedMode === "percent" ? amt * v / 100 : Math.min(v, amt);
+                return (
+                  <div style={{fontSize:11.5,color:"#8e8e93",marginTop:8}}>
+                    {f.sharedWho.trim() || "They"} pay {money(Math.round(theirs*100)/100)} · you pay {money(Math.round((amt-theirs)*100)/100)} of {money(amt)}
+                  </div>
+                );
+              })()}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Notes + an optional amount to surface on the card. Built for the
           irregular stuff structured fields can't hold — "Sydney owes ~$100 of
           the cruise," "she usually covers ~$40 of utilities." All manual. */}
@@ -3374,7 +3458,7 @@ function EnvelopeForm({ initial, onSave, onCancel }) {
   );
 }
 
-function EnvelopeDetail({ env, transactions, dataSince, onClose, onEdit, onDelete, onArchive, onFund, onMarkPaid, onMarkPeriodPaid, onUnmarkPeriod, onSetPeriodNote, onTogglePeriodNoteCleared, onSetPeriodAmount, onUpdateAmount, onToggleAutoAmount }) {
+function EnvelopeDetail({ env, transactions, dataSince, onClose, onEdit, onDelete, onArchive, onFund, onMarkPaid, onMarkPeriodPaid, onUnmarkPeriod, onSetPeriodNote, onTogglePeriodNoteCleared, onToggleShareWaived, onSetPeriodAmount, onUpdateAmount, onToggleAutoAmount }) {
   const [confirmDel, setConfirmDel] = useState(false);
   const [confirmArchive, setConfirmArchive] = useState(false);
   const [editingNoteKey, setEditingNoteKey] = useState(null);
@@ -3414,6 +3498,35 @@ function EnvelopeDetail({ env, transactions, dataSince, onClose, onEdit, onDelet
         {overdue && <div style={{display:"inline-block",marginTop:8,background:"#ff375f22",color:"#ff375f",borderRadius:20,padding:"4px 12px",fontSize:12,fontWeight:700}}>⚠ {periodLabel(due).toUpperCase()} STILL UNPAID</div>}
         {locked && <div style={{display:"inline-block",marginTop:8,marginLeft:6,background:"#ffd60a22",color:"#ffd60a",borderRadius:20,padding:"4px 12px",fontSize:12,fontWeight:700}}>🔒 LOCKED</div>}
       </div>
+
+      {/* Shared bill — this period's split, derived from what's been sent */}
+      {isShared(env) && (() => {
+        const sts = shareStatuses(env, transactions, dataSince);
+        const cur = sts[sts.length - 1];
+        const owedNow = sts.filter(x => x.open && !x.pending).reduce((sum, x) => sum + x.remaining, 0);
+        return (
+          <div className="card" style={{padding:14,marginBottom:12,border:"1px solid #64d2ff22"}}>
+            <div style={{display:"flex",alignItems:"center",gap:7,marginBottom:cur?10:0}}>
+              <span style={{fontSize:14}}>🤝</span>
+              <span style={{fontSize:13.5,color:"#aeaeb2",flex:1}}>
+                Shared with {env.shared.who} · {env.shared.mode === "percent" ? `${env.shared.value}%` : money(env.shared.value)}
+              </span>
+              {owedNow > 0.005 && <span style={{fontSize:15,fontWeight:700,color:"#64d2ff"}}>{money(owedNow)} owed</span>}
+            </div>
+            {cur && (
+              <>
+                <div style={{height:6,background:"#2c2c2e",borderRadius:3,overflow:"hidden"}}>
+                  <div style={{height:"100%",width:`${Math.min(100, cur.owed ? cur.repaid / cur.owed * 100 : 0)}%`,background:"#64d2ff",borderRadius:3}} />
+                </div>
+                <div style={{display:"flex",justifyContent:"space-between",fontSize:11.5,color:"#8e8e93",marginTop:6}}>
+                  <span>{periodLabel(new Date(cur.key+"T00:00:00"))}: {money(cur.repaid)} of {money(cur.owed)} from {env.shared.who}</span>
+                  <span>{cur.settled ? "✓ covered" : cur.waived ? "waived" : `${money(cur.remaining)} to go`}</span>
+                </div>
+              </>
+            )}
+          </div>
+        );
+      })()}
 
       {/* Manual note + flag — the shared-expense reminders you typed in */}
       {(env.note || env.flagAmount != null || env.flagLabel) && (
@@ -3697,9 +3810,31 @@ function EnvelopeDetail({ env, transactions, dataSince, onClose, onEdit, onDelet
                 </div>
                 </div>
 
+                {/* Shared bill: the other person's share of this period */}
+                {shareCovers(env, p.key) && !p.noData && (() => {
+                  const sh = shareStatuses(env, transactions, dataSince).find(x => x.key === p.key);
+                  if (!sh) return null;
+                  return (
+                    <div style={{display:"flex",alignItems:"center",gap:6,marginTop:9,background:"#64d2ff12",borderRadius:8,padding:"6px 10px"}}>
+                      <span style={{fontSize:11}}>🤝</span>
+                      <span style={{fontSize:12,flex:1,minWidth:0,color:sh.settled||sh.waived?"#636366":"#c7c7cc",textDecoration:sh.waived?"line-through":"none"}}>
+                        {sh.settled
+                          ? `${sh.who} covered ${money(sh.owed)} ✓`
+                          : `${sh.who}: ${money(sh.repaid)} of ${money(sh.owed)} · ${money(sh.remaining)} ${sh.pending ? "to come" : "owed"}`}
+                      </span>
+                      {!sh.settled && (
+                        <button className="link" style={{fontSize:11}} onClick={()=>onToggleShareWaived(env, p.key)}>
+                          {sh.waived ? "Undo" : "Waive"}
+                        </button>
+                      )}
+                    </div>
+                  );
+                })()}
+
                 {/* Per-period reminder — "Sydney owes $71" — persists across paid state */}
                 {editingNote ? (
                   <div style={{marginTop:9,background:"#2c2c2e",borderRadius:10,padding:9}}>
+                    {!shareCovers(env, p.key) && (<>
                     <div style={{fontSize:11,color:"#8e8e93",marginBottom:6}}>Covered someone's share? They'll show on Home until it's paid back.</div>
                     <div style={{display:"flex",gap:6,marginBottom:6}}>
                       <input className="in" value={noteDraft.owedBy} onChange={e=>setNoteDraft({...noteDraft, owedBy:e.target.value})}
@@ -3708,6 +3843,7 @@ function EnvelopeDetail({ env, transactions, dataSince, onClose, onEdit, onDelet
                         onChange={e=>setNoteDraft({...noteDraft, owedAmount:e.target.value})}
                         placeholder="$ owed" style={{width:92,flex:"none",fontSize:12.5,padding:"7px 10px"}} />
                     </div>
+                    </>)}
                     <input className="in" value={noteDraft.text} onChange={e=>setNoteDraft({...noteDraft, text:e.target.value})}
                       placeholder="Note (optional)" style={{width:"100%",boxSizing:"border-box",fontSize:12.5,padding:"7px 10px",marginBottom:6}} />
                     <div style={{display:"flex",gap:6}}>
@@ -3718,7 +3854,7 @@ function EnvelopeDetail({ env, transactions, dataSince, onClose, onEdit, onDelet
                     </div>
                   </div>
                 ) : note && (note.text || note.owedAmount > 0) ? (() => {
-                  const iou = owedStatus(env, p.key, transactions);
+                  const iou = shareCovers(env, p.key) ? null : owedStatus(env, p.key, transactions);
                   const done = note.cleared || iou?.settled;
                   return (
                   <div style={{display:"flex",alignItems:"center",gap:6,marginTop:9,background:"#2c2c2e",borderRadius:8,padding:"6px 10px"}}>
@@ -3735,7 +3871,7 @@ function EnvelopeDetail({ env, transactions, dataSince, onClose, onEdit, onDelet
                   );
                 })() : (
                   <button className="link" style={{fontSize:11,marginTop:7}}
-                    onClick={()=>{ setEditingNoteKey(p.key); setNoteDraft({ text: "", owedBy: lastOwedBy, owedAmount: "" }); }}>+ Note or IOU</button>
+                    onClick={()=>{ setEditingNoteKey(p.key); setNoteDraft({ text: "", owedBy: lastOwedBy, owedAmount: "" }); }}>{shareCovers(env, p.key) ? "+ Note" : "+ Note or IOU"}</button>
                 )}
               </div>
               );
@@ -3988,10 +4124,9 @@ function SplitSheet({ tx, envelopes, transactions, dataSince, onSave, onClose })
   // IOUs are judged without this deposit's own shares, so re-splitting it
   // doesn't see the debt it already paid down as settled.
   const otherTx = useMemo(() => transactions.filter(t => t.id !== tx.id), [transactions, tx.id]);
-  const iouFor = env => {
-    const key = oldestOpenOwedKey(env, otherTx);
-    return key ? owedStatus(env, key, otherTx) : null;
-  };
+  // The oldest unpaid share (shared bill) or open IOU this payback most
+  // likely belongs to.
+  const iouFor = env => oldestOpenOwed(env, otherTx, dataSince);
 
   function toggleBill(env) {
     if (rows.some(r => r.envelopeId === env.id)) {
@@ -3999,8 +4134,8 @@ function SplitSheet({ tx, envelopes, transactions, dataSince, onSave, onClose })
       return;
     }
     // Someone owes you on this bill? Then this is almost certainly them paying
-    // it back: aim the share at that IOU's period, so it settles the IOU on
-    // Home instead of pre-funding next month's bill.
+    // it back: aim the share at that IOU's (or unpaid share's) period, so it
+    // settles on Home instead of pre-funding next month's bill.
     const iou = iouFor(env);
     const p = iou ? periodInfo(env, iou.key) : periodFor(env);
     const left = Math.max(0, remaining);
@@ -4010,7 +4145,9 @@ function SplitSheet({ tx, envelopes, transactions, dataSince, onSave, onClose })
       amount: amt > 0 ? String(Math.round(amt * 100) / 100) : "",
       funds: !p.paid,
       periodKey: p.key,
-      iou: Boolean(iou),
+      // Shared bills count every split toward the share — the flag is only
+      // for one-off IOUs.
+      iou: Boolean(iou) && !isShared(env),
     }]);
   }
 
@@ -4050,7 +4187,8 @@ function SplitSheet({ tx, envelopes, transactions, dataSince, onSave, onClose })
           const iou = iouFor(env);
           const { key, due, paid } = row ? { ...periodInfo(env, row.periodKey), due: row.periodKey === current.key ? current.due : new Date(row.periodKey + "T00:00:00") } : current;
           const amt = targetAmount(env, key);
-          const onIou = Boolean(row?.iou);
+          const shared = isShared(env);
+          const onIou = shared ? Boolean(row && iou && row.periodKey === iou.key) : Boolean(row?.iou);
           return (
             <div key={env.id} style={{background:row?"#c5f13512":"#2c2c2e",border:row?"1px solid #c5f13566":"1px solid transparent",borderRadius:13,padding:"11px 13px"}}>
               <button onClick={()=>toggleBill(env)}
@@ -4078,7 +4216,16 @@ function SplitSheet({ tx, envelopes, transactions, dataSince, onSave, onClose })
                   </button>
                 </div>
               )}
-              {row && (iou || onIou) && (
+              {row && shared && iou && iou.key !== current.key && (
+                <button onClick={()=>retarget(env, onIou ? current.key : iou.key, false)}
+                  style={{marginTop:7,width:"100%",background:onIou?"#64d2ff1f":"#3a3a3c",color:onIou?"#64d2ff":"#aeaeb2",border:"none",borderRadius:9,
+                          padding:"8px 10px",fontSize:12,fontWeight:600,cursor:"pointer",fontFamily:"inherit",textAlign:"left"}}>
+                  {onIou
+                    ? `🤝 ${iou.who}'s ${periodLabel(new Date(iou.key+"T00:00:00"))} share (${money(iou.remaining)} left) — tap for ${periodLabel(current.due)}`
+                    : `${periodLabel(current.due)} share — tap for ${iou.who}'s unpaid ${periodLabel(new Date(iou.key+"T00:00:00"))} (${money(iou.remaining)})`}
+                </button>
+              )}
+              {row && !shared && (iou || onIou) && (
                 <button onClick={()=>onIou ? retarget(env, current.key, false) : retarget(env, iou.key, true)}
                   style={{marginTop:7,width:"100%",background:onIou?"#64d2ff1f":"#3a3a3c",color:onIou?"#64d2ff":"#aeaeb2",border:"none",borderRadius:9,
                           padding:"8px 10px",fontSize:12,fontWeight:600,cursor:"pointer",fontFamily:"inherit",textAlign:"left"}}>
@@ -4148,9 +4295,15 @@ function SplitShares({ env, transactions }) {
   );
 }
 
-function AssignSheet({ tx, envelopes, onAssign, onSplit, onSkip, onClose }) {
+function AssignSheet({ tx, envelopes, transactions = [], dataSince, onAssign, onSplit, onConfirmSplit, onSkip, onClose }) {
   const [remember, setRemember] = useState(true);
   const isCredit = tx.amount <= 0;
+  // Looks like a roommate's transfer toward a shared bill? Pre-fill it, so
+  // the usual case is one tap. Never applied without that tap — a transfer
+  // description doesn't always say who sent it.
+  const suggestion = useMemo(
+    () => (isCredit && onConfirmSplit ? suggestShareSplit(tx, envelopes, transactions, dataSince) : null),
+    [isCredit, onConfirmSplit, tx, envelopes, transactions, dataSince]);
   return (
     <Sheet onClose={onClose} title={tx.likelySplit ? "Split this across bills?" : isCredit ? "Money came back — where from?" : "Where does this go?"}>
       <div className="card" style={{padding:14,marginBottom:14}}>
@@ -4160,9 +4313,30 @@ function AssignSheet({ tx, envelopes, onAssign, onSplit, onSkip, onClose }) {
         </div>
       </div>
 
+      {suggestion && (
+        <div className="card" style={{padding:14,marginBottom:12,border:"1px solid #64d2ff55"}}>
+          <div style={{fontSize:13,fontWeight:600,marginBottom:8}}>🤝 Looks like {suggestion.allocations[0].who}'s share</div>
+          {suggestion.allocations.map(a => {
+            const env = envelopes.find(e => e.id === a.envelopeId);
+            return (
+              <div key={a.envelopeId + a.periodKey} style={{display:"flex",justifyContent:"space-between",fontSize:13,color:"#c7c7cc",padding:"3px 0"}}>
+                <span>{env?.name} · {periodLabel(new Date(a.periodKey+"T00:00:00"))}</span>
+                <span style={{fontWeight:600}}>{money(a.amount)}</span>
+              </div>
+            );
+          })}
+          {suggestion.leftover > 0.005 && (
+            <div style={{display:"flex",justifyContent:"space-between",fontSize:12,color:"#8e8e93",padding:"3px 0"}}>
+              <span>Rest stays as income</span><span>{money(suggestion.leftover)}</span>
+            </div>
+          )}
+          <button className="btn-green" style={{marginTop:10,fontSize:14.5,padding:12}}
+            onClick={()=>onConfirmSplit(suggestion.allocations)}>Confirm</button>
+        </div>
+      )}
       {isCredit && (
-        <button className={tx.likelySplit ? "btn-green" : "btn-dim"} style={{marginBottom:12,fontSize:14.5,padding:13}} onClick={onSplit}>
-          Someone paid me back for bills — split it
+        <button className={tx.likelySplit && !suggestion ? "btn-green" : "btn-dim"} style={{marginBottom:12,fontSize:14.5,padding:13}} onClick={onSplit}>
+          {suggestion ? "Split it differently" : "Someone paid me back for bills — split it"}
         </button>
       )}
       {isCredit && (
