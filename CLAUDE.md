@@ -150,6 +150,10 @@ Budget state lives on the server (Redis via `/api/state`), not primarily in the 
 - `web-push` is pinned to 3.6.7: 4.x is ESM-only and crashes on load under the CJS `api/` files on Vercel.
 - **Bank freshness**: Plaid only pulls from the bank a few times a day, so "my bank shows it but Budgetgum doesn't" is usually Plaid lag, not an app bug. `GET /api/notify?dry=1` returns a `sync` block (Plaid's last refresh time, transactions Plaid has that the app doesn't). `requestRefresh()` in `api/_plaid.js` calls `/transactions/refresh` — from Sync (≤ once per 15 min, followed by quiet re-syncs at 1 and 3 min) and from the scheduled check (≤ once per 6h); if Plaid refuses (add-on not enabled) it backs off for 24h. `fetchAllTransactions()` pages through `transactionsGet` (the old single call capped at 100).
 
+## Demo build (`REACT_APP_DEMO=1`)
+
+A public demo for employers and clients, deployed as a **separate Vercel project** from this same repo with only `REACT_APP_DEMO=1` set (no Plaid, KV, session or VAPID variables). `src/index.js` then loads `src/demo/` before rendering: `mockApi.js` replaces `window.fetch` for every `/api/*` path with a fake backend in `localStorage` (keys `seal_demo_*`), and `seed.js` builds a sample budget relative to today. The real UI and `engine.js` run unchanged. Any password unlocks, Sync adds a few fake purchases from `SYNC_POOL`, bank linking, push and passkeys answer "turned off in the demo", and `DemoBanner` offers a reset. Nothing in the demo can reach the real backend. If you add a new `/api` route the UI calls, add a case to `handle()` in `mockApi.js`.
+
 ## Known gaps / deliberate non-features (don't "fix" these without understanding why)
 
 - **No multi-user support.** Redis keys (`plaid:access_token`, `plaid:accounts`, `app:state`) are fixed singleton strings, not namespaced per user. Adding a second user requires re-keying all of these plus the auth model.

@@ -69,7 +69,7 @@ function LockScreen({ onUnlock, passkey }) {
         @keyframes shake{0%,100%{transform:translateX(0)}25%{transform:translateX(-6px)}75%{transform:translateX(6px)}}.shake{animation:shake .3s}`}</style>
       <div style={{fontSize:64,marginBottom:20}}>🍬</div>
       <div style={{fontSize:32,fontWeight:700,letterSpacing:"-1.2px",marginBottom:6}}>Budgetgum</div>
-      <div style={{fontSize:15,color:"#636366",marginBottom:36}}>{faceId ? "Unlock with Face ID or your password" : "Enter your password to unlock"}</div>
+      <div style={{fontSize:15,color:"#636366",marginBottom:36}}>{process.env.REACT_APP_DEMO === "1" ? "Demo: type any password to unlock" : faceId ? "Unlock with Face ID or your password" : "Enter your password to unlock"}</div>
       {faceId && (
         <button onClick={unlockWithPasskey} disabled={busy}
           style={{background:"#c5f135",color:"#000",border:"none",borderRadius:14,padding:16,width:"100%",fontFamily:"inherit",fontSize:17,fontWeight:600,cursor:"pointer",marginBottom:22,opacity:busy?.4:1}}>
@@ -2392,7 +2392,8 @@ function NotificationSettings({ state, saveNow, onToast }) {
         Checked every couple of hours between 8am and 9pm, even when the app is closed.
       </div>
 
-      {server && !server.configured ? note("Not set up on the server yet. Add the VAPID keys to Vercel (see SETUP_GUIDE.txt).")
+      {process.env.REACT_APP_DEMO === "1" ? note("Notifications are turned off in the demo. In the real app they arrive on your phone, even when the app is closed.")
+        : server && !server.configured ? note("Not set up on the server yet. Add the VAPID keys to Vercel (see SETUP_GUIDE.txt).")
         : isIOS && !installed ? note("On iPhone, notifications only work from the Home Screen app. Tap Share → Add to Home Screen, then open Budgetgum from there.")
         : !supported ? note("This browser doesn't support push notifications.")
         : server && (
