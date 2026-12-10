@@ -559,7 +559,16 @@ export default function App() {
 
   function saveEnvelope(data) {
     if (data.id) {
-      setEnvelopes(p => p.map(e => e.id === data.id ? stampShareSince({ ...e, ...data }) : e));
+      setEnvelopes(p => p.map(e => {
+        if (e.id !== data.id) return e;
+        const next = { ...e, ...data };
+        // Switched into a debt: start payoff tracking from today's balance.
+        if (data.type === TYPES.DEBT && e.type !== TYPES.DEBT) {
+          next.originalBalance = data.currentBalance;
+          next.startDate = new Date().toISOString().split("T")[0];
+        }
+        return stampShareSince(next);
+      }));
       showToast("Envelope updated");
     } else {
       // createdAt is the floor for "was this period missed?" — a bill added
@@ -3300,6 +3309,19 @@ function EnvelopeForm({ initial, onSave, onCancel }) {
     sharedMode: initial.shared?.mode || "percent", sharedValue: initial.shared?.value ?? "",
   });
   const set = (k,v) => setF(p => ({...p,[k]:v}));
+  // The type picker. "Shared bill" isn't its own engine type — it's a
+  // recurring bill with `shared` set — but it reads as one, so it gets a row.
+  const [changingType, setChangingType] = useState(false);
+  const typeChoices = Object.values(TYPES).flatMap(t => {
+    const c = { key: t, type: t, label: TYPE_META[t].label, blurb: TYPE_META[t].blurb };
+    return t !== TYPES.RECURRING ? [c] : [c, { key: "shared", type: t, shared: true, label: "Shared bill",
+      blurb: "A recurring bill someone pays part of. Rent or utilities with a roommate." }];
+  });
+  const choiceOf = s => s.type === TYPES.RECURRING && s.sharedOn ? "shared" : s.type;
+  function pickType(c) {
+    setF(p => ({ ...p, type: c.type,
+      sharedOn: c.type === TYPES.RECURRING ? Boolean(c.shared) : p.sharedOn }));
+  }
   const bill = isBill(f.type);
   const target = hasTarget(f.type);
 
@@ -3330,18 +3352,39 @@ function EnvelopeForm({ initial, onSave, onCancel }) {
 
   return (
     <Sheet onClose={onCancel} title={initial.id ? "Edit Envelope" : "New Envelope"}>
-      {!initial.id && (
+      {(!initial.id || changingType) ? (
         <>
           <Label>Type</Label>
           <div style={{display:"flex",flexDirection:"column",gap:7,marginBottom:6}}>
-            {Object.values(TYPES).map(t => (
-              <button key={t} onClick={()=>set("type",t)}
-                style={{background:f.type===t?"#c5f13518":"#2c2c2e",border:f.type===t?"1px solid #c5f135":"1px solid transparent",
-                        borderRadius:12,padding:"11px 13px",textAlign:"left",cursor:"pointer",fontFamily:"inherit"}}>
-                <div style={{fontSize:14,fontWeight:600,color:f.type===t?"#c5f135":"#fff"}}>{TYPE_META[t].label}</div>
-                <div style={{fontSize:11.5,color:"#8e8e93",marginTop:2,lineHeight:1.4}}>{TYPE_META[t].blurb}</div>
-              </button>
-            ))}
+            {typeChoices.map(c => {
+              const on = choiceOf(f) === c.key;
+              return (
+                <button key={c.key} onClick={()=>pickType(c)}
+                  style={{background:on?"#c5f13518":"#2c2c2e",border:on?"1px solid #c5f135":"1px solid transparent",
+                          borderRadius:12,padding:"11px 13px",textAlign:"left",cursor:"pointer",fontFamily:"inherit"}}>
+                  <div style={{fontSize:14,fontWeight:600,color:on?"#c5f135":"#fff"}}>{c.label}</div>
+                  <div style={{fontSize:11.5,color:"#8e8e93",marginTop:2,lineHeight:1.4}}>{c.blurb}</div>
+                </button>
+              );
+            })}
+          </div>
+          {initial.id && f.type !== initial.type && (
+            <div style={{fontSize:11.5,color:"#ff9f0a",lineHeight:1.5,marginBottom:6}}>
+              Funded money and assigned transactions stay with this envelope. Past payments
+              will now be read as a {TYPE_META[f.type].label.toLowerCase()} envelope's would.
+            </div>
+          )}
+        </>
+      ) : (
+        <>
+          <Label>Type</Label>
+          <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",
+                       background:"#2c2c2e",borderRadius:12,padding:"11px 13px",marginBottom:6}}>
+            <div style={{fontSize:14,fontWeight:600}}>{typeChoices.find(c => c.key === choiceOf(f)).label}</div>
+            <button onClick={()=>setChangingType(true)}
+              style={{background:"none",border:"none",color:"#c5f135",fontSize:14,fontWeight:600,cursor:"pointer",fontFamily:"inherit"}}>
+              Change
+            </button>
           </div>
         </>
       )}
