@@ -4159,6 +4159,11 @@ function FundSheet({ env, sts, transactions, dataSince, onFund, onUnfund, onClos
   const period = activeDueDate(env, transactions, dataSince);
   const periodKeyStr = periodKey(env, transactions, dataSince);
   const n = parseFloat(amt) || 0;
+  // Shared bill: you only need to set aside YOUR part — the other person's
+  // share arrives as their own transfer. `youLeft` already subtracts what
+  // you've put in this period (not counting their "Adds to funding" shares).
+  const sb = isShared(env) ? shareBreakdown(env, periodKeyStr, transactions, dataSince) : null;
+  const myLeft = sb && !sb.billPaid ? sb.youLeft : 0;
   return (
     <Sheet onClose={onClose} title={`Fund ${env.name}`}>
       <div style={{display:"flex",gap:10,marginBottom:16}}>
@@ -4176,10 +4181,17 @@ function FundSheet({ env, sts, transactions, dataSince, onFund, onUnfund, onClos
           Needs {money(need)} more to cover {money(targetAmount(env, periodKeyStr))}{period ? ` for ${periodLabel(period)}` : ""}.
         </div>
       )}
+      {sb && !sb.billPaid && sb.yours > 0 && (
+        <div style={{background:"#2c2c2e",borderRadius:11,padding:"10px 13px",marginBottom:14,fontSize:12.5,color:"#c7c7cc",lineHeight:1.45}}>
+          Your share is {money(sb.yours)} of {money(sb.bill)} ({sb.who} covers {money(sb.theirs)}).{" "}
+          {myLeft > 0.005 ? `${money(myLeft)} left for you to set aside.` : "Your part is fully set aside ✓"}
+        </div>
+      )}
       <Label>Amount</Label>
       <input className="in" type="number" value={amt} autoFocus onChange={e=>setAmt(e.target.value)} placeholder="0" />
-      <div style={{display:"flex",gap:7,marginTop:9,marginBottom:16}}>
-        {need>0 && <button className="chip" onClick={()=>setAmt(String(Math.min(need,sts)))}>Fill the gap</button>}
+      <div style={{display:"flex",flexWrap:"wrap",gap:7,marginTop:9,marginBottom:16}}>
+        {myLeft>0.005 && <button className="chip" onClick={()=>setAmt(String(Math.round(Math.min(myLeft,sts)*100)/100))}>My share</button>}
+        {need>0 && <button className="chip" onClick={()=>setAmt(String(Math.min(need,sts)))}>{sb ? "Whole bill" : "Fill the gap"}</button>}
         <button className="chip" onClick={()=>setAmt(String(Math.max(0,Math.floor(sts/2))))}>Half of safe</button>
         {(env.funded||0)>0 && <button className="chip" onClick={()=>setAmt(String(env.funded))}>All of it</button>}
       </div>
