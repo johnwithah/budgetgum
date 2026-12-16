@@ -29,6 +29,7 @@ const EMPTY = {
   lastSync: null,
   importSince: '2026-07-14',
   autoLockMinutes: 2,
+  taxSetAside: 25,
   // Push notification preferences. Defaults live in _notifications.js and
   // EMPTY_STATE in src/useCloudState.js; null means "use the defaults."
   notifications: null,
@@ -70,6 +71,8 @@ module.exports = async (req, res) => {
       importSince:  body.importSince  || '2026-07-14',
       autoLockMinutes: Number.isInteger(body.autoLockMinutes) && body.autoLockMinutes >= 0 && body.autoLockMinutes <= 1440
         ? body.autoLockMinutes : 2,
+      taxSetAside: typeof body.taxSetAside === 'number' && body.taxSetAside >= 0 && body.taxSetAside <= 60
+        ? body.taxSetAside : 25,
       notifications: body.notifications && typeof body.notifications === 'object' && !Array.isArray(body.notifications)
         ? body.notifications : null,
       updatedAt:    Date.now(),

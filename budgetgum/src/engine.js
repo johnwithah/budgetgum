@@ -798,6 +798,90 @@ export function promoPlan(env, from = new Date()) {
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
+// MONTHLY NEED — what the whole plan costs, and what each paycheck must bring in
+// ═════════════════════════════════════════════════════════════════════════════
+//
+// Every envelope turned into "dollars per month", then into "dollars per
+// paycheck". It's a plan figure, not history: it reads amounts you've set, not
+// what you spent.
+//
+//   spending   monthlyBudget
+//   recurring  billAmount scaled to a month (weekly × 52 ÷ 12, annual ÷ 12),
+//              minus the other person's share if the bill is shared
+//   debt       what the card shows: the payment that beats the 0% deadline if
+//              there is one, else the suggested payment — never below the
+//              minimum payment
+//   goal       the suggested payment to stay on pace
+//
+// Pass active envelopes only — archived ones aren't part of the plan.
+
+const WEEKS_PER_MONTH = 52 / 12;
+const perMonth = (amount, frequency) =>
+  frequency === "weekly" ? amount * WEEKS_PER_MONTH
+  : frequency === "annual" ? amount / 12
+  : amount;
+
+export function monthlyCost(env, from = new Date()) {
+  const freq = env.frequency || "monthly";
+  switch (env.type) {
+    case TYPES.SPENDING:
+      return { monthly: env.monthlyBudget || 0, note: null };
+    case TYPES.RECURRING: {
+      const bill = env.billAmount || 0;
+      const theirs = isShared(env) ? shareOf(env, null) : 0;
+      const mine = Math.max(0, bill - theirs);
+      const parts = [];
+      if (freq === "weekly") parts.push(`${money(mine)}/wk`);
+      if (freq === "annual") parts.push(`${money(mine)}/yr`);
+      if (theirs > 0) parts.push(`your part of ${money(bill)}`);
+      return { monthly: perMonth(mine, freq), note: parts.join(" · ") || null };
+    }
+    case TYPES.DEBT: {
+      if ((env.currentBalance || 0) <= 0) return { monthly: 0, note: "paid off" };
+      const plan = promoPlan(env, from);
+      const base = plan ? plan.monthly : perMonth(suggestedPayment(env), freq);
+      const min = perMonth(env.minimumPayment || 0, freq);
+      const monthly = Math.max(base, min);
+      const note = plan ? "beats the 0% deadline"
+        : monthly === min && min > base ? "minimum payment"
+        : env.targetDate ? "to pay off on time" : null;
+      return { monthly, note };
+    }
+    case TYPES.GOAL: {
+      const monthly = perMonth(suggestedPayment(env), freq);
+      return { monthly, note: monthly > 0 ? "to stay on pace" : "reached or no date" };
+    }
+    default:
+      return { monthly: 0, note: null };
+  }
+}
+
+export function monthlyExpenses(envelopes, from = new Date()) {
+  const items = envelopes.map(env => ({ env, ...monthlyCost(env, from) }));
+  const byType = {};
+  for (const t of Object.values(TYPES)) byType[t] = 0;
+  let total = 0;
+  for (const it of items) {
+    byType[it.env.type] = (byType[it.env.type] || 0) + it.monthly;
+    total += it.monthly;
+  }
+  return { items, byType, total };
+}
+
+// How often you get paid, and how a monthly figure divides across paychecks.
+// Only weekly is offered in the UI for now; the rest are ready for a setting.
+export const PAY_FREQUENCIES = {
+  weekly:      { label: "week",      perYear: 52 },
+  biweekly:    { label: "2 weeks",   perYear: 26 },
+  semimonthly: { label: "paycheck",  perYear: 24 },
+  monthly:     { label: "month",     perYear: 12 },
+};
+export function perPaycheck(monthly, payFrequency = "weekly") {
+  const f = PAY_FREQUENCIES[payFrequency] || PAY_FREQUENCIES.weekly;
+  return (monthly * 12) / f.perYear;
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
 // SAFE TO SPEND
 // ═════════════════════════════════════════════════════════════════════════════
 //

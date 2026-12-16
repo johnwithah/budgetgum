@@ -15,6 +15,7 @@ import {
   owedToYou, owedStatus, oldestOpenOwed, noteActive, noteSummary,
   isShared, shareCovers, shareStatuses, suggestShareSplit, shareBreakdown,
   incomeByMonth, incomeBySource, incomeByWeek, incomeStats, incomeTransactions,
+  monthlyExpenses, perPaycheck, PAY_FREQUENCIES,
   money, daysBetween, DOW,
 } from "./engine";
 
@@ -155,7 +156,7 @@ export default function App() {
   const [splitTx, setSplitTx] = useState(null);     // a deposit being split across bills
   const [txDetail, setTxDetail] = useState(null);   // a sorted transaction being viewed/edited
   const [activityView, setActivityView] = useState("all");   // all | income
-  const [insightsView, setInsightsView] = useState("spending");   // spending | debt | goals | income
+  const [insightsView, setInsightsView] = useState("monthly");   // monthly | spending | debt | goals | income
   const [settings, setSettings] = useState(false);
   const [showArchive, setShowArchive] = useState(false);
 
@@ -1221,7 +1222,7 @@ export default function App() {
         <div style={S.page}>
           <div className="sec">Insights</div>
           <div style={{display:"flex",gap:6,background:"#1c1c1e",borderRadius:11,padding:4,marginBottom:16}}>
-            {[["spending","Spending"],["debt","Debt"],["goals","Goals"],["income","Income"]].map(([v,label])=>(
+            {[["monthly","Monthly"],["spending","Spending"],["debt","Debt"],["goals","Goals"],["income","Income"]].map(([v,label])=>(
               <button key={v} onClick={()=>setInsightsView(v)}
                 style={{flex:1,background:insightsView===v?"#2c2c2e":"transparent",color:insightsView===v?"#fff":"#8e8e93",
                         border:"none",borderRadius:8,padding:"8px 0",fontSize:13.5,fontWeight:600,cursor:"pointer",fontFamily:"inherit"}}>
@@ -1229,6 +1230,12 @@ export default function App() {
               </button>
             ))}
           </div>
+
+          {insightsView === "monthly" && (
+            <MonthlyView envelopes={envelopes} transactions={transactions}
+              taxRate={state.taxSetAside ?? 25} onSetTax={r=>saveNow({...state, taxSetAside:r})}
+              onOpen={env=>setDetailEnv(env)} onAdd={()=>setEditEnv({})} />
+          )}
 
           {insightsView === "spending" && (
             spendingEnvelopes.length === 0 ? (
@@ -1632,6 +1639,151 @@ function EnvelopeTransactions({ env, transactions }) {
 // the current partial month and week, because comparing a half-finished July
 // against complete months would understate every single time you looked.
 // ═════════════════════════════════════════════════════════════════════════════
+// ═════════════════════════════════════════════════════════════════════════════
+// MONTHLY — what the whole plan costs a month, and what each paycheck must cover
+// ═════════════════════════════════════════════════════════════════════════════
+// Pay frequency is fixed to weekly for now; perPaycheck() already handles the
+// others, so a Settings choice only has to replace this constant.
+const PAY_FREQUENCY = "weekly";
+const MONTHLY_GROUPS = [
+  [TYPES.RECURRING, "Bills"],
+  [TYPES.SPENDING,  "Spending"],
+  [TYPES.DEBT,      "Debt payments"],
+  [TYPES.GOAL,      "Goals"],
+];
+
+function MonthlyView({ envelopes, transactions, taxRate, onSetTax, onOpen, onAdd }) {
+  const { items, byType, total } = useMemo(() => monthlyExpenses(envelopes), [envelopes]);
+  const stats = useMemo(() => incomeStats(transactions), [transactions]);
+  const unit = PAY_FREQUENCIES[PAY_FREQUENCY].label;
+  const need = perPaycheck(total, PAY_FREQUENCY);        // after taxes
+  // Gig payouts (Lyft, Uber, Amazon…) arrive with no tax withheld, so the
+  // target is grossed up: set aside taxRate% of what you earn, and the rest
+  // still has to cover the plan.
+  const earn = taxRate < 100 ? need / (1 - taxRate / 100) : need;
+  const missing = items.filter(it => it.monthly <= 0 && it.note !== "paid off" && it.env.type !== TYPES.GOAL);
+
+  if (!envelopes.length) {
+    return (
+      <div className="card" style={{padding:28,textAlign:"center"}}>
+        <div style={{fontSize:36,marginBottom:10}}>▦</div>
+        <div style={{fontSize:15,fontWeight:600,marginBottom:4}}>Nothing to add up yet</div>
+        <div style={{fontSize:13,color:"#636366",lineHeight:1.5,marginBottom:16}}>
+          Add your bills, spending budgets and debts. This page totals what they cost a
+          month and what you need to earn each week to cover it.
+        </div>
+        <button className="btn-green" onClick={onAdd}>Add an Envelope</button>
+      </div>
+    );
+  }
+
+  // Compare the target against a typical week of real income, once there's
+  // enough history (2+ complete weeks) for an average to mean anything.
+  const hasIncome = stats.weeksTracked >= 2;
+  const avg = stats.avgWeek;
+  const gap = avg - earn;
+  const scale = Math.max(earn, avg, 1);
+  const stepTax = d => onSetTax(Math.max(0, Math.min(50, taxRate + d)));
+  const stepBtn = {width:28,height:28,borderRadius:8,border:"none",background:"#3a3a3c",color:"#fff",fontSize:16,fontWeight:600,cursor:"pointer",fontFamily:"inherit",lineHeight:1}
+
+  return (
+    <>
+      {/* Headline: the weekly number */}
+      <div className="card" style={{padding:"18px 18px 16px",marginBottom:14}}>
+        <div style={{fontSize:11.5,color:"#8e8e93",fontWeight:600,textTransform:"uppercase",letterSpacing:".5px"}}>
+          Weekly gig goal
+        </div>
+        <div style={{fontSize:38,fontWeight:700,letterSpacing:"-1.8px",color:"#c5f135",lineHeight:1.1,marginTop:3}}>
+          {money(Math.ceil(earn))}<span style={{fontSize:18,fontWeight:600,color:"#8e8e93",letterSpacing:"-.3px"}}> / {unit}</span>
+        </div>
+        <div style={{fontSize:12.5,color:"#8e8e93",marginTop:5,lineHeight:1.5}}>
+          {taxRate > 0
+            ? <>Set aside {money(Math.round(earn - need))} for taxes, {money(Math.ceil(need))} left covers {money(Math.round(total))} a month in expenses</>
+            : <>Covers {money(Math.round(total))} a month in expenses</>}
+        </div>
+        <div style={{display:"flex",alignItems:"center",gap:10,marginTop:12,background:"#2c2c2e",borderRadius:10,padding:"8px 10px"}}>
+          <div style={{flex:1,fontSize:12.5,color:"#8e8e93"}}>Tax set-aside</div>
+          <button style={stepBtn} onClick={()=>stepTax(-5)} aria-label="Less tax set-aside">−</button>
+          <div style={{width:40,textAlign:"center",fontSize:14,fontWeight:700}}>{taxRate}%</div>
+          <button style={stepBtn} onClick={()=>stepTax(5)} aria-label="More tax set-aside">+</button>
+        </div>
+
+        {hasIncome && (
+          <div style={{marginTop:14,paddingTop:14,borderTop:".5px solid rgba(255,255,255,.07)"}}>
+            {[["Goal", earn, "#c5f135"], ["Typical week", avg, gap >= 0 ? "#30d158" : "#ff9f0a"]].map(([label, val, color]) => (
+              <div key={label} style={{display:"flex",alignItems:"center",gap:10,marginBottom:7}}>
+                <div style={{width:84,fontSize:11.5,color:"#8e8e93"}}>{label}</div>
+                <div className="bar" style={{flex:1,height:7}}>
+                  <div className="fill" style={{width:`${(val/scale)*100}%`,background:color}}/>
+                </div>
+                <div style={{width:64,textAlign:"right",fontSize:13,fontWeight:600}}>{money(Math.round(val))}</div>
+              </div>
+            ))}
+            <div style={{fontSize:12.5,fontWeight:600,marginTop:4,color:gap >= 0 ? "#30d158" : "#ff9f0a"}}>
+              {gap >= 0
+                ? `Your typical week of gig income beats it by ${money(Math.round(gap))}`
+                : `Your typical week of gig income is ${money(Math.round(-gap))} short`}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Breakdown by kind */}
+      <div className="card" style={{padding:"14px 16px",marginBottom:14}}>
+        {MONTHLY_GROUPS.filter(([t]) => byType[t] > 0).map(([t, label], i) => (
+          <div key={t} style={{display:"flex",alignItems:"center",padding:"7px 0",borderTop:i?".5px solid rgba(255,255,255,.07)":"none"}}>
+            <div style={{flex:1,fontSize:14,fontWeight:500}}>{label}</div>
+            <div style={{textAlign:"right"}}>
+              <div style={{fontSize:14.5,fontWeight:700,letterSpacing:"-.3px"}}>{money(Math.round(byType[t]))}<span style={{fontSize:11,color:"#636366",fontWeight:500}}>/mo</span></div>
+              <div style={{fontSize:11,color:"#636366"}}>{money(Math.round(perPaycheck(byType[t], PAY_FREQUENCY)))} / {unit}</div>
+            </div>
+          </div>
+        ))}
+      </div>
+
+      {/* Every envelope that goes into the total */}
+      {MONTHLY_GROUPS.map(([t, label]) => {
+        const rows = items.filter(it => it.env.type === t && it.monthly > 0)
+                          .sort((a, b) => b.monthly - a.monthly);
+        if (!rows.length) return null;
+        return (
+          <div key={t}>
+            <div className="sec">{label}</div>
+            <div className="grp" style={{marginBottom:14}}>
+              {rows.map(({ env, monthly, note }) => (
+                <button key={env.id} className="row row-tap" onClick={()=>onOpen(env)}
+                  style={{width:"100%",textAlign:"left",background:"none",border:"none",fontFamily:"inherit",color:"#fff"}}>
+                  <EnvIcon env={env} size={32} radius={9} bg={(env.color||"#0a84ff")+"22"} />
+                  <div style={{flex:1,minWidth:0}}>
+                    <div style={{fontSize:14.5,fontWeight:500,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{env.name}</div>
+                    {note && <div style={{fontSize:11.5,color:"#636366",marginTop:1}}>{note}</div>}
+                  </div>
+                  <div style={{textAlign:"right"}}>
+                    <div style={{fontSize:15,fontWeight:700,letterSpacing:"-.3px"}}>{money(Math.round(monthly))}</div>
+                    <div style={{fontSize:11,color:"#636366"}}>{money(Math.round(perPaycheck(monthly, PAY_FREQUENCY)))} / {unit}</div>
+                  </div>
+                </button>
+              ))}
+            </div>
+          </div>
+        );
+      })}
+
+      {missing.length > 0 && (
+        <div className="card" style={{padding:"12px 14px",marginBottom:14,fontSize:12.5,color:"#ff9f0a",lineHeight:1.5}}>
+          Not counted — no amount set: {missing.map(it => it.env.name).join(", ")}
+        </div>
+      )}
+
+      <div style={{fontSize:11.5,color:"#48484a",lineHeight:1.55,textAlign:"center",padding:"0 12px 8px"}}>
+        Weekly = monthly × 12 ÷ 52. The amounts per envelope are after taxes; the goal
+        at the top adds the tax set-aside. Typical week = your average week of
+        deposits over the last 8 full weeks, skipping weeks with none.
+      </div>
+    </>
+  );
+}
+
 function IncomeView({ transactions, onOpenTx }) {
   const [monthKey, setMonthKey] = useState(null);   // null = current month
 
