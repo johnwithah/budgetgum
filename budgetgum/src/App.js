@@ -15,8 +15,8 @@ import {
   owedToYou, owedStatus, oldestOpenOwed, noteActive, noteSummary,
   isShared, shareCovers, shareStatuses, suggestShareSplit, shareBreakdown,
   incomeByMonth, incomeBySource, incomeByWeek, incomeStats, incomeTransactions,
-  monthlyExpenses, perPaycheck, PAY_FREQUENCIES, suggestedBudget,
-  money, daysBetween, DOW,
+  monthlyExpenses, perPaycheck, PAY_FREQUENCIES, suggestedBudget, billCalendar,
+  money, daysBetween, startOfDay, DOW,
 } from "./engine";
 
 const api = (path, body) =>
@@ -27,7 +27,6 @@ const api = (path, body) =>
     body: body ? JSON.stringify(body) : undefined,
   });
 
-const ICONS  = ["💳","🏦","🏠","⚡","🚗","🛒","🍕","🎬","💊","✈️","🎓","📱","🐾","🏋️","🎮","💰","🎯","📚"];
 const COLORS = ["#30d158","#0a84ff","#ffd60a","#bf5af2","#ff375f","#ff9f0a","#64d2ff","#5e5ce6","#ff6961","#34c759"];
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -351,9 +350,13 @@ export default function App() {
         });
 
         // Adopt merchant branding from Plaid the first time we see it. Only
-        // fills empty fields — anything you set by hand is never overwritten.
+        // fills empty fields — anything you set by hand is never overwritten,
+        // and `logoChosen` (set whenever you pick an icon yourself, emoji
+        // included) keeps a cleared logo from coming back on the next sync.
+        // Spending envelopes are skipped: they span many stores, so one
+        // merchant's logo would be wrong for the whole category.
         nextEnvelopes = nextEnvelopes.map(env => {
-          if (env.logoUrl || env.website) return env;
+          if (env.logoUrl || env.website || env.logoChosen || env.type === TYPES.SPENDING) return env;
           const hit = matched.find(t => t.envelopeId === env.id && (t.logo || t.website));
           if (!hit) return env;
           return { ...env, logoUrl: hit.logo || env.logoUrl, website: hit.website || env.website };
@@ -1509,8 +1512,10 @@ function logoSrcFor(env) {
 }
 
 function EnvIcon({ env, size = 36, radius = 10, bg, style }) {
-  const [failed, setFailed] = useState(false);
-  const src = failed ? null : logoSrcFor(env);
+  // Remember WHICH image failed, so picking a different logo tries again.
+  const [failedSrc, setFailedSrc] = useState(null);
+  const wanted = logoSrcFor(env);
+  const src = wanted && wanted !== failedSrc ? wanted : null;
   const fontSize = Math.round(size * 0.48);
 
   return (
@@ -1522,7 +1527,7 @@ function EnvIcon({ env, size = 36, radius = 10, bg, style }) {
       ...style,
     }}>
       {src ? (
-        <img src={src} alt="" onError={()=>setFailed(true)}
+        <img src={src} alt="" onError={()=>setFailedSrc(src)}
           style={{width:"72%",height:"72%",objectFit:"contain",borderRadius:4}}/>
       ) : (env?.icon || "💸")}
     </div>
@@ -3120,7 +3125,218 @@ function EnvRow({ env, transactions, dataSince, onOpen, onFund }) {
 // BILLS VIEW — today up top, unpaid grouped by month, then a paid archive.
 // The whole point: no bill is ever in an ambiguous state.
 // ═════════════════════════════════════════════════════════════════════════════
-function BillsView({ bills, transactions, dataSince, onOpen, onMarkPaid }) {
+// The Bills tab: a switch between the original List (grouped by month), a
+// week-by-week breakdown of one month, and a month calendar. The choice is
+// remembered on this device.
+const BILLS_VIEW_KEY = "bg_bills_view";
+function BillsView(props) {
+  const [view, setViewState] = useState(() => {
+    try { return localStorage.getItem(BILLS_VIEW_KEY) || "list"; } catch { return "list"; }
+  });
+  const setView = v => { setViewState(v); try { localStorage.setItem(BILLS_VIEW_KEY, v); } catch {} };
+  return (
+    <>
+      <div style={{display:"flex",gap:6,background:"#1c1c1e",borderRadius:11,padding:4,marginBottom:16}}>
+        {[["list","List"],["weeks","Weeks"],["calendar","Calendar"]].map(([v,label])=>(
+          <button key={v} onClick={()=>setView(v)}
+            style={{flex:1,background:view===v?"#2c2c2e":"transparent",color:view===v?"#fff":"#8e8e93",
+                    border:"none",borderRadius:8,padding:"8px 0",fontSize:13.5,fontWeight:600,cursor:"pointer",fontFamily:"inherit"}}>
+            {label}
+          </button>
+        ))}
+      </div>
+      {view === "list" && <BillsList {...props} />}
+      {view === "weeks" && <BillsByWeek {...props} />}
+      {view === "calendar" && <BillsCalendar {...props} />}
+    </>
+  );
+}
+
+// ── Shared pieces for the Weeks and Calendar views ──────────────────────────
+const sameDay = (a, b) => a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+const OCC_STYLE = {
+  paid:    { label: "Paid",    color: "#30d158" },
+  overdue: { label: "Overdue", color: "#ff375f" },
+  due:     { label: null,      color: "#fff" },
+  nodata:  { label: "—",       color: "#636366" },
+};
+
+function MonthPager({ offset, setOffset, label, sub }) {
+  return (
+    <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",marginBottom:14}}>
+      <button className="link" style={{fontSize:22,color:"#8e8e93",padding:"0 6px"}} onClick={()=>setOffset(o=>o-1)}>‹</button>
+      <div style={{textAlign:"center"}}>
+        <div style={{fontSize:17,fontWeight:700,letterSpacing:"-.4px"}}>{label}</div>
+        {sub && <div style={{fontSize:11.5,color:"#8e8e93",marginTop:1}}>{sub}</div>}
+      </div>
+      <button className="link" style={{fontSize:22,color:"#8e8e93",padding:"0 6px"}} onClick={()=>setOffset(o=>o+1)}>›</button>
+    </div>
+  );
+}
+
+function useMonthBills(bills, transactions, dataSince, offset) {
+  const now = new Date();
+  const first = new Date(now.getFullYear(), now.getMonth() + offset, 1);
+  const last = new Date(first.getFullYear(), first.getMonth() + 1, 0);
+  const occ = useMemo(() => billCalendar(bills, transactions, first, last, dataSince),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [bills, transactions, dataSince, offset]);
+  const total = occ.reduce((s, o) => s + o.amount, 0);
+  const paid = occ.filter(o => o.status === "paid").reduce((s, o) => s + o.amount, 0);
+  return { first, last, occ, total, paid,
+    label: first.toLocaleDateString("en-US", { month: "long", year: "numeric" }),
+    sub: occ.length ? `${money(Math.round(total))} in bills · ${money(Math.round(paid))} paid` : "No bills due" };
+}
+
+function BillOccRow({ o, showDay = true, onOpen }) {
+  const st = OCC_STYLE[o.status];
+  const auto = o.env.autopay && o.status === "due";
+  return (
+    <button className="row row-tap" onClick={()=>onOpen(o.env)}
+      style={{width:"100%",textAlign:"left",background:"none",border:"none",fontFamily:"inherit",color:"#fff",gap:11}}>
+      <EnvIcon env={o.env} size={32} radius={9} />
+      <div style={{flex:1,minWidth:0}}>
+        <div style={{fontSize:14.5,fontWeight:500,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap",
+          color:o.status==="paid"?"#8e8e93":"#fff"}}>{o.env.name}</div>
+        <div style={{fontSize:11.5,color:"#636366",marginTop:1}}>
+          {showDay && o.due.toLocaleDateString("en-US",{weekday:"short",month:"short",day:"numeric"})}
+          {showDay && (st.label || auto) && " · "}
+          {st.label && <span style={{color:st.color,fontWeight:600}}>{st.label}</span>}
+          {!st.label && auto && "Autopay"}
+        </div>
+      </div>
+      <div style={{fontSize:15,fontWeight:700,letterSpacing:"-.3px",color:st.color,
+        textDecoration:o.status==="paid"?"line-through":"none",textDecorationColor:"#30d15888"}}>
+        {money(o.amount)}
+      </div>
+    </button>
+  );
+}
+
+// ── Weeks: one month, cut into Sunday–Saturday weeks ────────────────────────
+function BillsByWeek({ bills, transactions, dataSince, onOpen }) {
+  const [offset, setOffset] = useState(0);
+  const m = useMonthBills(bills, transactions, dataSince, offset);
+  const today = startOfDay(new Date());
+
+  const weeks = [];
+  let ws = new Date(m.first); ws.setDate(ws.getDate() - ws.getDay());
+  while (ws <= m.last) {
+    const we = new Date(ws); we.setDate(we.getDate() + 6);
+    const s0 = ws, e0 = we;
+    const items = m.occ.filter(o => o.due >= s0 && o.due <= e0);
+    weeks.push({ start: new Date(ws), end: we, items });
+    ws = new Date(ws); ws.setDate(ws.getDate() + 7);
+  }
+  const fmt = d => d.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+
+  return (
+    <>
+      <MonthPager offset={offset} setOffset={setOffset} label={m.label} sub={m.sub} />
+      {weeks.map(w => {
+        const due = w.items.filter(o => o.status !== "paid" && o.status !== "nodata").reduce((s, o) => s + o.amount, 0);
+        const all = w.items.reduce((s, o) => s + o.amount, 0);
+        const isNow = today >= w.start && today <= w.end;
+        // Clip the week's label to the month so "Nov 30 – Dec 6" reads as "Dec 1 – 6".
+        const a = w.start < m.first ? m.first : w.start, b = w.end > m.last ? m.last : w.end;
+        return (
+          <div key={w.start.toISOString()} style={{marginBottom:18}}>
+            <div style={{display:"flex",alignItems:"center",gap:10,marginBottom:9}}>
+              <div style={{fontSize:12.5,fontWeight:700,textTransform:"uppercase",letterSpacing:".7px",color:isNow?"#c5f135":"#8e8e93"}}>
+                {fmt(a)} – {a.getMonth()===b.getMonth() ? b.getDate() : fmt(b)}
+              </div>
+              {isNow && <div style={{fontSize:10.5,fontWeight:700,color:"#000",background:"#c5f135",borderRadius:6,padding:"1px 6px"}}>THIS WEEK</div>}
+              <div style={{flex:1,height:".5px",background:"rgba(255,255,255,.1)"}}/>
+              <div style={{fontSize:12,fontWeight:600,color:due>0?"#ffd60a":"#48484a"}}>
+                {w.items.length ? (due > 0 ? `${money(Math.round(due))} due` : `${money(Math.round(all))} · all paid`) : "—"}
+              </div>
+            </div>
+            {w.items.length === 0 ? (
+              <div style={{fontSize:12.5,color:"#48484a",padding:"2px 2px 0"}}>No bills this week</div>
+            ) : (
+              <div className="grp">
+                {w.items.map(o => <BillOccRow key={o.env.id + o.key} o={o} onOpen={onOpen} />)}
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </>
+  );
+}
+
+// ── Calendar: a month grid, tap a day to see what's due ─────────────────────
+function BillsCalendar({ bills, transactions, dataSince, onOpen }) {
+  const [offset, setOffset] = useState(0);
+  const [picked, setPicked] = useState(null);
+  const m = useMonthBills(bills, transactions, dataSince, offset);
+  const today = startOfDay(new Date());
+
+  // Default selection: today if it's in view, else the month's first bill day.
+  const selected = picked && picked.getMonth() === m.first.getMonth() && picked.getFullYear() === m.first.getFullYear()
+    ? picked
+    : (today.getMonth() === m.first.getMonth() && today.getFullYear() === m.first.getFullYear()) ? today
+    : (m.occ[0]?.due || m.first);
+  const changeMonth = f => { setPicked(null); setOffset(f); };
+
+  const cells = [];
+  for (let i = 0; i < m.first.getDay(); i++) cells.push(null);
+  for (let d = 1; d <= m.last.getDate(); d++) cells.push(new Date(m.first.getFullYear(), m.first.getMonth(), d));
+  const dayItems = d => m.occ.filter(o => sameDay(o.due, d));
+  const selItems = dayItems(selected);
+
+  return (
+    <>
+      <MonthPager offset={offset} setOffset={changeMonth} label={m.label} sub={m.sub} />
+      <div className="card" style={{padding:"10px 8px 8px",marginBottom:14}}>
+        <div style={{display:"grid",gridTemplateColumns:"repeat(7,1fr)",marginBottom:4}}>
+          {DOW.map(d => <div key={d} style={{textAlign:"center",fontSize:10.5,fontWeight:600,color:"#636366"}}>{d[0]}</div>)}
+        </div>
+        <div style={{display:"grid",gridTemplateColumns:"repeat(7,1fr)",gap:3}}>
+          {cells.map((d, i) => {
+            if (!d) return <div key={"e"+i}/>;
+            const items = dayItems(d);
+            const isSel = sameDay(d, selected), isToday = sameDay(d, today);
+            const hasOverdue = items.some(o => o.status === "overdue");
+            const allPaid = items.length > 0 && items.every(o => o.status === "paid");
+            return (
+              <button key={i} onClick={()=>setPicked(d)}
+                style={{minHeight:54,borderRadius:9,border:isToday?"1.5px solid #c5f135":"1.5px solid transparent",
+                  background:isSel?"#2c2c2e":"transparent",color:"#fff",fontFamily:"inherit",cursor:"pointer",
+                  display:"flex",flexDirection:"column",alignItems:"center",padding:"5px 1px 4px",gap:3}}>
+                <div style={{fontSize:12.5,fontWeight:isToday?700:500,color:d<today&&!isToday?"#636366":"#fff"}}>{d.getDate()}</div>
+                {items.length > 0 && (
+                  <div style={{display:"flex",flexWrap:"wrap",justifyContent:"center",gap:2,opacity:allPaid?.45:1}}>
+                    {items.slice(0, 2).map(o => <EnvIcon key={o.env.id+o.key} env={o.env} size={15} radius={4} />)}
+                    {items.length > 2 && <div style={{fontSize:9,color:"#8e8e93",lineHeight:"15px"}}>+{items.length-2}</div>}
+                  </div>
+                )}
+                {items.length > 0 && (
+                  <div style={{width:4,height:4,borderRadius:2,background:hasOverdue?"#ff375f":allPaid?"#30d158":"#ffd60a"}}/>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      <div className="sec">{selected.toLocaleDateString("en-US",{weekday:"long",month:"long",day:"numeric"})}</div>
+      {selItems.length === 0 ? (
+        <div className="card" style={{padding:18,textAlign:"center",fontSize:13,color:"#636366"}}>Nothing due this day.</div>
+      ) : (
+        <div className="grp">{selItems.map(o => <BillOccRow key={o.env.id+o.key} o={o} showDay={false} onOpen={onOpen} />)}</div>
+      )}
+      <div style={{display:"flex",justifyContent:"center",gap:14,marginTop:14,fontSize:11,color:"#636366"}}>
+        {[["#ffd60a","Due"],["#30d158","Paid"],["#ff375f","Overdue"]].map(([c,l]) => (
+          <span key={l} style={{display:"flex",alignItems:"center",gap:5}}><span style={{width:6,height:6,borderRadius:3,background:c}}/>{l}</span>
+        ))}
+      </div>
+    </>
+  );
+}
+
+// ── List: the original view — overdue, then unpaid by month, then paid ──────
+function BillsList({ bills, transactions, dataSince, onOpen, onMarkPaid }) {
   const today = new Date();
   const todayStr = today.toLocaleDateString("en-US", { weekday:"long", month:"long", day:"numeric" });
 
@@ -3557,6 +3773,189 @@ function GoalCard({ env, onClick }) {
   );
 }
 
+// ═════════════════════════════════════════════════════════════════════════════
+// ICON PICKER — logos from your own merchants, a list of common companies, any
+// website, or an emoji. Picking anything here sets `logoChosen`, so a bank
+// sync never swaps your choice back (see the branding step in syncBank).
+// ═════════════════════════════════════════════════════════════════════════════
+const BRANDS = [
+  ["Amazon","amazon.com"],["Walmart","walmart.com"],["Target","target.com"],["Costco","costco.com"],
+  ["Sam's Club","samsclub.com"],["Kroger","kroger.com"],["Publix","publix.com"],["Aldi","aldi.us"],
+  ["Whole Foods","wholefoodsmarket.com"],["Trader Joe's","traderjoes.com"],["Harris Teeter","harristeeter.com"],
+  ["Food Lion","foodlion.com"],["Lidl","lidl.com"],["Instacart","instacart.com"],["Dollar General","dollargeneral.com"],
+  ["Starbucks","starbucks.com"],["McDonald's","mcdonalds.com"],["Chick-fil-A","chick-fil-a.com"],
+  ["Taco Bell","tacobell.com"],["Wendy's","wendys.com"],["Chipotle","chipotle.com"],["Dunkin'","dunkindonuts.com"],
+  ["DoorDash","doordash.com"],["Uber Eats","ubereats.com"],["Grubhub","grubhub.com"],
+  ["Uber","uber.com"],["Lyft","lyft.com"],["Shell","shell.com"],["Exxon","exxon.com"],["BP","bp.com"],
+  ["Chevron","chevron.com"],["Circle K","circlek.com"],["Wawa","wawa.com"],["QuikTrip","quiktrip.com"],
+  ["Home Depot","homedepot.com"],["Lowe's","lowes.com"],["Best Buy","bestbuy.com"],["Apple","apple.com"],
+  ["CVS","cvs.com"],["Walgreens","walgreens.com"],["PetSmart","petsmart.com"],["Chewy","chewy.com"],
+  ["Netflix","netflix.com"],["Spotify","spotify.com"],["Hulu","hulu.com"],["Disney+","disneyplus.com"],
+  ["Max","max.com"],["YouTube","youtube.com"],["Prime Video","primevideo.com"],["Audible","audible.com"],
+  ["Verizon","verizon.com"],["AT&T","att.com"],["T-Mobile","t-mobile.com"],["Xfinity","xfinity.com"],
+  ["Spectrum","spectrum.com"],["Duke Energy","duke-energy.com"],["Dominion Energy","dominionenergy.com"],
+  ["Progressive","progressive.com"],["GEICO","geico.com"],["State Farm","statefarm.com"],["Allstate","allstate.com"],
+  ["Chase","chase.com"],["Capital One","capitalone.com"],["Discover","discover.com"],["Amex","americanexpress.com"],
+  ["Citi","citi.com"],["Wells Fargo","wellsfargo.com"],["Bank of America","bankofamerica.com"],["Synchrony","synchrony.com"],
+  ["Affirm","affirm.com"],["Klarna","klarna.com"],["PayPal","paypal.com"],["Venmo","venmo.com"],["Cash App","cash.app"],
+  ["Planet Fitness","planetfitness.com"],["ChatGPT","openai.com"],["Claude","claude.ai"],["Google","google.com"],
+  ["Microsoft","microsoft.com"],["Adobe","adobe.com"],["Nintendo","nintendo.com"],["PlayStation","playstation.com"],
+  ["Xbox","xbox.com"],["Steam","steampowered.com"],["Airbnb","airbnb.com"],["Delta","delta.com"],
+  ["Southwest","southwest.com"],["American Airlines","aa.com"],["Marriott","marriott.com"],
+];
+
+const EMOJI_GROUPS = [
+  ["Money",    "💳 🏦 💰 💵 💸 🪙 📈 📉 🧾 🐷 💎 🏧"],
+  ["Home",     "🏠 🏡 🏢 🔑 🛋️ 🛏️ 🧹 🧺 🔧 🪴 💡 🔥"],
+  ["Utilities","⚡ 💧 📶 📱 ☎️ 📺 🌐 🗑️ ♨️ 🔌"],
+  ["Food",     "🛒 🍎 🥦 🥩 🍞 🥛 🍕 🍔 🌮 🍣 🍜 ☕ 🧋 🍺 🍷 🍩"],
+  ["Getting around","🚗 ⛽ 🅿️ 🚕 🚌 🚆 ✈️ 🛞 🔧 🛵 🚲 🧳"],
+  ["Health",   "💊 🩺 🦷 👓 🧴 💪 🏋️ 🧘 🏥 💆"],
+  ["Shopping", "🛍️ 👕 👟 👜 💄 💇 🎁 📦 🧸 💍"],
+  ["Fun",      "🎬 🎮 🎵 🎧 📚 🎨 🎟️ ⚽ 🏈 🎣 🏖️ 🎉"],
+  ["Family & pets","👶 🧒 🎓 🏫 🐾 🐶 🐱 🐠 ❤️ 💐"],
+  ["Work & tech","💼 💻 🖥️ ⌨️ 🖨️ ☁️ 🛠️ 📝 🚘 🧑‍💻"],
+  ["Goals",    "🎯 🏆 🌴 🗺️ 🏔️ 🛟 🌱 ⭐ 🚀 🧱"],
+].map(([label, list]) => [label, list.split(" ")]);
+
+// Companies you actually pay, from your transactions: Plaid's logo or website
+// when it sent one, otherwise a match against BRANDS by name. This envelope's
+// own merchants come first, then the rest by how often you buy there.
+function merchantLogos(transactions, envId) {
+  const brandByKey = BRANDS.map(([name, domain]) => [name.toLowerCase().replace(/[^a-z0-9]/g, ""), name, domain])
+    .filter(([k]) => k.length >= 3);
+  const found = new Map();
+  for (const t of transactions) {
+    if (!(t.amount > 0) || !t.desc) continue;
+    let name = t.desc, logoUrl = t.logo || "", website = domainOf(t.website) || "";
+    if (!logoUrl && !website) {
+      const flat = t.desc.toLowerCase().replace(/[^a-z0-9]/g, "");
+      const hit = brandByKey.find(([k]) => flat.includes(k));
+      if (!hit) continue;
+      name = hit[1]; website = hit[2];
+    }
+    const key = website || logoUrl;
+    const cur = found.get(key) || { name, logoUrl, website, count: 0, mine: 0 };
+    cur.count += 1;
+    if (envId && t.envelopeId === envId) cur.mine += 1;
+    found.set(key, cur);
+  }
+  return [...found.values()].sort((a, b) => b.mine - a.mine || b.count - a.count).slice(0, 24);
+}
+
+function LogoTile({ name, logoUrl, website, on, onClick }) {
+  return (
+    <button type="button" onClick={onClick} title={name}
+      style={{width:62,display:"flex",flexDirection:"column",alignItems:"center",gap:4,background:"none",border:"none",padding:0,cursor:"pointer",fontFamily:"inherit"}}>
+      <div style={{width:46,height:46,borderRadius:12,background:"#2c2c2e",display:"flex",alignItems:"center",justifyContent:"center",
+        boxShadow:on?"0 0 0 2.5px #c5f135":"none"}}>
+        <EnvIcon env={{ icon: "🏷️", logoUrl, website }} size={40} radius={10} bg="#fff" />
+      </div>
+      <div style={{fontSize:10,color:on?"#c5f135":"#8e8e93",width:"100%",textAlign:"center",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{name}</div>
+    </button>
+  );
+}
+
+function IconPicker({ f, setF, envId, transactions = [] }) {
+  const [tab, setTab] = useState(f.logoUrl || f.website ? "logo" : "emoji");
+  const [q, setQ] = useState("");
+  const [custom, setCustom] = useState("");
+  const mine = useMemo(() => merchantLogos(transactions, envId), [transactions, envId]);
+
+  const pickLogo = (logoUrl, website) => setF(p => ({ ...p, logoUrl: logoUrl || "", website: website || "", logoChosen: true }));
+  const pickEmoji = ic => setF(p => ({ ...p, icon: ic, logoUrl: "", website: "", logoChosen: true }));
+  const isOn = (logoUrl, website) => (logoUrl && f.logoUrl === logoUrl) || (!f.logoUrl && website && domainOf(f.website) === website);
+
+  const needle = q.trim().toLowerCase();
+  const typedDomain = domainOf(q);
+  const match = name => !needle || name.toLowerCase().includes(needle);
+  const mineShown = mine.filter(m => match(m.name));
+  const mineDomains = new Set(mine.map(m => m.website).filter(Boolean));
+  const brandsShown = BRANDS.filter(([name, domain]) => !mineDomains.has(domain) && (match(name) || (needle && domain.includes(needle))));
+  const usingLogo = Boolean(f.logoUrl || f.website);
+
+  return (
+    <div className="card" style={{padding:13,marginBottom:6}}>
+      <div style={{display:"flex",alignItems:"center",gap:12,marginBottom:12}}>
+        <EnvIcon env={{icon:f.icon, color:f.color, website:f.website, logoUrl:f.logoUrl}} size={44} radius={12} bg={f.color+"22"} />
+        <div style={{flex:1,fontSize:12,color:"#8e8e93",lineHeight:1.45}}>
+          {usingLogo ? "Using a logo. If it ever fails to load, your emoji shows instead." : "Using an emoji."}
+        </div>
+        {usingLogo && (
+          <button type="button" className="link" style={{fontSize:12.5,fontWeight:600,color:"#0a84ff"}}
+            onClick={()=>pickEmoji(f.icon)}>Use emoji</button>
+        )}
+      </div>
+
+      <div style={{display:"flex",gap:6,background:"#2c2c2e",borderRadius:9,padding:3,marginBottom:12}}>
+        {[["logo","Company logo"],["emoji","Emoji"]].map(([v,l]) => (
+          <button key={v} type="button" onClick={()=>setTab(v)}
+            style={{flex:1,background:tab===v?"#48484a":"transparent",color:tab===v?"#fff":"#8e8e93",border:"none",borderRadius:7,
+              padding:"6px 0",fontSize:12.5,fontWeight:600,cursor:"pointer",fontFamily:"inherit"}}>{l}</button>
+        ))}
+      </div>
+
+      {tab === "logo" && (
+        <>
+          <input className="in" value={q} onChange={e=>setQ(e.target.value)} placeholder="Search, or type a website (e.g. publix.com)"
+            autoCapitalize="none" autoCorrect="off" style={{marginBottom:12}} />
+          {typedDomain && !BRANDS.some(([,d]) => d === typedDomain) && (
+            <div style={{marginBottom:12}}>
+              <LogoTile name={typedDomain} website={typedDomain} on={isOn("", typedDomain)}
+                onClick={()=>pickLogo("", typedDomain)} />
+            </div>
+          )}
+          {mineShown.length > 0 && (
+            <>
+              <div style={{fontSize:11,fontWeight:600,color:"#8e8e93",textTransform:"uppercase",letterSpacing:".5px",marginBottom:8}}>Where you shop</div>
+              <div style={{display:"flex",flexWrap:"wrap",gap:"10px 4px",marginBottom:14}}>
+                {mineShown.map(m => <LogoTile key={m.website || m.logoUrl} {...m} on={isOn(m.logoUrl, m.website)}
+                  onClick={()=>pickLogo(m.logoUrl, m.website)} />)}
+              </div>
+            </>
+          )}
+          {brandsShown.length > 0 && (
+            <>
+              <div style={{fontSize:11,fontWeight:600,color:"#8e8e93",textTransform:"uppercase",letterSpacing:".5px",marginBottom:8}}>Companies</div>
+              <div style={{display:"flex",flexWrap:"wrap",gap:"10px 4px",maxHeight:needle?"none":250,overflowY:"auto"}}>
+                {brandsShown.map(([name, domain]) => <LogoTile key={domain} name={name} website={domain} on={isOn("", domain)}
+                  onClick={()=>pickLogo("", domain)} />)}
+              </div>
+            </>
+          )}
+          {needle && !typedDomain && mineShown.length === 0 && brandsShown.length === 0 && (
+            <div style={{fontSize:12.5,color:"#8e8e93",lineHeight:1.5}}>
+              No match. Type the company's website instead, like <b>example.com</b>.
+            </div>
+          )}
+        </>
+      )}
+
+      {tab === "emoji" && (
+        <>
+          {EMOJI_GROUPS.map(([label, list]) => (
+            <div key={label} style={{marginBottom:10}}>
+              <div style={{fontSize:11,fontWeight:600,color:"#8e8e93",textTransform:"uppercase",letterSpacing:".5px",marginBottom:6}}>{label}</div>
+              <div style={{display:"flex",flexWrap:"wrap",gap:6}}>
+                {list.map(ic => (
+                  <button key={label+ic} type="button" onClick={()=>pickEmoji(ic)}
+                    style={{width:40,height:40,borderRadius:10,background:!usingLogo&&f.icon===ic?"#c5f135":"#2c2c2e",fontSize:20,border:"none",cursor:"pointer"}}>{ic}</button>
+                ))}
+              </div>
+            </div>
+          ))}
+          <div style={{display:"flex",gap:8,alignItems:"center",marginTop:4}}>
+            <input className="in" value={custom} onChange={e=>setCustom(e.target.value)} placeholder="Or type any emoji"
+              style={{flex:1}} maxLength={8} />
+            <button type="button" className="link" style={{fontSize:13.5,fontWeight:600,color:custom.trim()?"#0a84ff":"#48484a"}}
+              disabled={!custom.trim()} onClick={()=>{ pickEmoji(custom.trim()); setCustom(""); }}>Use</button>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
 function EnvelopeForm({ initial, transactions = [], dataSince, onSave, onCancel }) {
   const [f, setF] = useState({
     type: initial.type || TYPES.SPENDING,
@@ -3569,7 +3968,7 @@ function EnvelopeForm({ initial, transactions = [], dataSince, onSave, onCancel 
     postPromoAPR: initial.postPromoAPR || "", paymentUrl: initial.paymentUrl || "",
     autopay: initial.autopay || false, autopayLeadDays: initial.autopayLeadDays ?? 5,
     id: initial.id, matchPatterns: initial.matchPatterns || [],
-    website: initial.website || "", logoUrl: initial.logoUrl || "",
+    website: initial.website || "", logoUrl: initial.logoUrl || "", logoChosen: initial.logoChosen || false,
     note: initial.note || "", flagLabel: initial.flagLabel || "", flagAmount: initial.flagAmount ?? "",
     sharedOn: Boolean(initial.shared), sharedWho: initial.shared?.who || "",
     sharedMode: initial.shared?.mode || "percent", sharedValue: initial.shared?.value ?? "",
@@ -3836,27 +4235,8 @@ function EnvelopeForm({ initial, transactions = [], dataSince, onSave, onCancel 
           placeholder="100" style={{flex:1}} />
       </div>
 
-      <Label style={{marginTop:16}}>Logo <Dim>(optional)</Dim></Label>
-      <div className="card" style={{padding:13,marginBottom:6}}>
-        <div style={{display:"flex",alignItems:"center",gap:12,marginBottom:10}}>
-          <EnvIcon env={{icon:f.icon, color:f.color, website:f.website, logoUrl:f.logoUrl}}
-            size={44} radius={12} bg={f.color+"22"} />
-          <div style={{flex:1,fontSize:11.5,color:"#8e8e93",lineHeight:1.5}}>
-            Type a company's website and Budgetgum will pull its logo. Leave it blank
-            to keep the emoji.
-          </div>
-        </div>
-        <input className="in" value={f.website} onChange={e=>set("website",e.target.value)}
-          placeholder="progressive.com" autoCapitalize="none" autoCorrect="off" />
-      </div>
-
-      <Label style={{marginTop:16}}>Emoji <Dim>(used if there's no logo)</Dim></Label>
-      <div style={{display:"flex",flexWrap:"wrap",gap:7,marginBottom:6}}>
-        {ICONS.map(ic=>(
-          <button key={ic} onClick={()=>set("icon",ic)}
-            style={{width:42,height:42,borderRadius:11,background:f.icon===ic?"#c5f135":"#2c2c2e",fontSize:20,border:"none",cursor:"pointer"}}>{ic}</button>
-        ))}
-      </div>
+      <Label style={{marginTop:16}}>Icon</Label>
+      <IconPicker f={f} setF={setF} envId={initial.id} transactions={transactions} />
 
       <Label>Color</Label>
       <div style={{display:"flex",gap:9,flexWrap:"wrap",marginBottom:6}}>

@@ -414,6 +414,72 @@ export function paymentHistory(env, transactions, count = 6, dataSince = null, e
   return out.sort((a, b) => b.dueDate - a.dueDate);
 }
 
+// ── Every due date of a bill inside a date range (calendar + weekly views) ───
+//
+// A weekly bill shows up four or five times in a month, a monthly bill once, an
+// annual bill only in its month. Each occurrence carries its own paid state,
+// read the same way paymentHistory reads it: a cleared payment credited to that
+// due date (periodDueForTx, so periodOverride is honored) or a manual mark.
+//
+//   status  "paid"     — payment cleared or marked paid
+//           "overdue"  — due date passed, nothing paid, inside our data window
+//           "due"      — not paid yet, due today or later
+//           "nodata"   — past, unpaid, but before we have bank data to judge
+export function billOccurrences(env, transactions, start, end, dataSince = null) {
+  if (!isBill(env.type)) return [];
+  const from = startOfDay(start), to = startOfDay(end);
+  const today = startOfDay();
+  const manualSet = new Set([
+    ...(env.manualPaidPeriods || []),
+    ...(env.manualPaidPeriod ? [env.manualPaidPeriod] : []),
+  ]);
+  const byPeriod = new Map();
+  for (const t of transactions) {
+    if (t.envelopeId !== env.id || !(t.amount > 0)) continue;
+    const k = keyOf(periodDueForTx(env, t));
+    if (!k) continue;
+    if (!byPeriod.has(k)) byPeriod.set(k, []);
+    byPeriod.get(k).push(t);
+  }
+  const floor = dataFloor(env, dataSince);
+
+  const step = d => {
+    if (env.frequency === "weekly") return addDays(d, 7);
+    if (env.frequency === "annual") {
+      const [m, day] = (env.annualDate || "01-01").split("-").map(Number);
+      return clampDay(d.getFullYear() + 1, m - 1, day);
+    }
+    return clampDay(d.getFullYear(), d.getMonth() + 1, env.dueDay || 1);
+  };
+
+  const out = [];
+  let due = nextDueDate(env, from);
+  for (let i = 0; due && due <= to && i < 60; i++) {
+    const key = keyOf(due);
+    const hits = byPeriod.get(key) || [];
+    const paidAmount = hits.reduce((s, t) => s + t.amount, 0);
+    const paid = paidAmount > 0 || manualSet.has(key);
+    const status = paid ? "paid"
+      : due >= today ? "due"
+      : floor && due < floor ? "nodata"
+      : "overdue";
+    out.push({
+      env, due, key, status,
+      amount: paidAmount > 0 ? paidAmount : targetAmount(env, key),
+      paidDate: hits.length ? hits.map(t => t.date).sort().slice(-1)[0] : null,
+    });
+    due = step(due);
+  }
+  return out;
+}
+
+// All bills' occurrences in a range, sorted by date.
+export function billCalendar(bills, transactions, start, end, dataSince = null) {
+  return bills
+    .flatMap(env => billOccurrences(env, transactions, start, end, dataSince))
+    .sort((a, b) => a.due - b.due || (a.env.name || "").localeCompare(b.env.name || ""));
+}
+
 // ── Spending envelopes: how much of this month's budget is gone? ─────────────
 // What a spending envelope has actually cost you this month.
 //
