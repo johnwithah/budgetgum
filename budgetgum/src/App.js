@@ -15,7 +15,7 @@ import {
   owedToYou, owedStatus, oldestOpenOwed, noteActive, noteSummary,
   isShared, shareCovers, shareStatuses, suggestShareSplit, shareBreakdown,
   incomeByMonth, incomeBySource, incomeByWeek, incomeStats, incomeTransactions,
-  monthlyExpenses, perPaycheck, PAY_FREQUENCIES, suggestedBudget, billCalendar,
+  monthlyExpenses, perPaycheck, PAY_FREQUENCIES, suggestedBudget, billCalendar, weeklyPlan, weekStartOf,
   money, daysBetween, startOfDay, DOW,
 } from "./engine";
 
@@ -1222,7 +1222,8 @@ export default function App() {
               </div>
             </>
           ) : (
-            <BillsView bills={bills} transactions={transactions} dataSince={dataSince}
+            <BillsView bills={bills} envelopes={envelopes} transactions={transactions} dataSince={dataSince}
+              taxRate={state.taxSetAside ?? 25}
               onOpen={env=>setDetailEnv(env)} onMarkPaid={env=>markPaid(env)} />
           )}
           <ArchiveLink count={archivedEnvelopes.length} onClick={()=>setShowArchive(true)} />
@@ -3188,6 +3189,60 @@ function useMonthBills(bills, transactions, dataSince, offset) {
     sub: occ.length ? `${money(Math.round(total))} in bills · ${money(Math.round(paid))} paid` : "No bills due" };
 }
 
+// The week-by-week earning plan (weeklyPlan in engine.js), long enough to
+// reach the end of the month being viewed. Returns a lookup by week start.
+function useWeekPlan(envelopes, transactions, dataSince, taxRate, monthLast) {
+  return useMemo(() => {
+    const week0 = weekStartOf(new Date());
+    const weeks = Math.floor(daysBetween(week0, weekStartOf(monthLast)) / 7) + 1;
+    if (weeks < 1) return new Map();
+    const rows = weeklyPlan(envelopes, transactions, { dataSince, weeks: Math.min(weeks, 60), taxRate });
+    return new Map(rows.map(r => [r.start.getTime(), r]));
+  }, [envelopes, transactions, dataSince, taxRate, monthLast]);
+}
+
+// "Earn $X this week", with what it's made of. Collapsed shows one line.
+function WeekPlanCard({ row, taxRate, open: startOpen = false, isNow }) {
+  const [open, setOpen] = useState(startOpen);
+  if (!row) return null;
+  const due = row.dueThisWeek;
+  const covered = due.reduce((s, d) => s + (d.amount - d.remaining), 0);
+  const line = (label, val, sub, color = "#fff") => val > 0.5 && (
+    <div style={{display:"flex",alignItems:"baseline",gap:8,padding:"6px 0",borderTop:".5px solid rgba(255,255,255,.07)"}}>
+      <div style={{flex:1}}>
+        <div style={{fontSize:13}}>{label}</div>
+        {sub && <div style={{fontSize:11,color:"#636366",marginTop:1,lineHeight:1.4}}>{sub}</div>}
+      </div>
+      <div style={{fontSize:13.5,fontWeight:600,color}}>{money(Math.round(val))}</div>
+    </div>
+  );
+  return (
+    <div className="card" style={{padding:"11px 13px",marginBottom:10,border:isNow?"1px solid #c5f13544":"none"}}>
+      <button type="button" onClick={()=>setOpen(o=>!o)}
+        style={{display:"flex",alignItems:"center",width:"100%",background:"none",border:"none",padding:0,color:"#fff",fontFamily:"inherit",cursor:"pointer",textAlign:"left"}}>
+        <div style={{flex:1,fontSize:12.5,color:"#8e8e93"}}>{isNow ? "Earn this week" : "Earn that week"}</div>
+        <div style={{fontSize:17,fontWeight:700,letterSpacing:"-.5px",color:"#c5f135"}}>{money(Math.ceil(row.earn))}</div>
+        <span style={{color:"#636366",fontSize:13,marginLeft:8}}>{open ? "▾" : "▸"}</span>
+      </button>
+      {open && (
+        <div style={{marginTop:8}}>
+          {line("Bills due this week", row.billsDue,
+            due.length ? due.map(d => d.env.name).join(", ") + (covered > 0.5 ? ` · ${money(Math.round(covered))} already set aside` : "") : null)}
+          {due.length > 0 && row.billsDue <= 0.5 && (
+            <div style={{fontSize:11.5,color:"#30d158",padding:"6px 0",borderTop:".5px solid rgba(255,255,255,.07)"}}>
+              ✓ Bills due this week are already covered
+            </div>
+          )}
+          {line("Set aside for later bills", row.setAside, "A share of bills due in the coming weeks")}
+          {line("Spending budgets", row.spending, "Your monthly budgets, per week")}
+          {line("Goals", row.goals)}
+          {line(`Taxes (${taxRate}%)`, row.taxes, null, "#8e8e93")}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function BillOccRow({ o, showDay = true, onOpen }) {
   const st = OCC_STYLE[o.status];
   const auto = o.env.autopay && o.status === "due";
@@ -3214,10 +3269,11 @@ function BillOccRow({ o, showDay = true, onOpen }) {
 }
 
 // ── Weeks: one month, cut into Sunday–Saturday weeks ────────────────────────
-function BillsByWeek({ bills, transactions, dataSince, onOpen }) {
+function BillsByWeek({ bills, envelopes = [], transactions, dataSince, taxRate = 25, onOpen }) {
   const [offset, setOffset] = useState(0);
   const m = useMonthBills(bills, transactions, dataSince, offset);
   const today = startOfDay(new Date());
+  const plan = useWeekPlan(envelopes, transactions, dataSince, taxRate, m.last);
 
   const weeks = [];
   let ws = new Date(m.first); ws.setDate(ws.getDate() - ws.getDay());
@@ -3251,6 +3307,7 @@ function BillsByWeek({ bills, transactions, dataSince, onOpen }) {
                 {w.items.length ? (due > 0 ? `${money(Math.round(due))} due` : `${money(Math.round(all))} · all paid`) : "—"}
               </div>
             </div>
+            <WeekPlanCard row={plan.get(w.start.getTime())} taxRate={taxRate} isNow={isNow} open={isNow} />
             {w.items.length === 0 ? (
               <div style={{fontSize:12.5,color:"#48484a",padding:"2px 2px 0"}}>No bills this week</div>
             ) : (
@@ -3266,11 +3323,12 @@ function BillsByWeek({ bills, transactions, dataSince, onOpen }) {
 }
 
 // ── Calendar: a month grid, tap a day to see what's due ─────────────────────
-function BillsCalendar({ bills, transactions, dataSince, onOpen }) {
+function BillsCalendar({ bills, envelopes = [], transactions, dataSince, taxRate = 25, onOpen }) {
   const [offset, setOffset] = useState(0);
   const [picked, setPicked] = useState(null);
   const m = useMonthBills(bills, transactions, dataSince, offset);
   const today = startOfDay(new Date());
+  const plan = useWeekPlan(envelopes, transactions, dataSince, taxRate, m.last);
 
   // Default selection: today if it's in view, else the month's first bill day.
   const selected = picked && picked.getMonth() === m.first.getMonth() && picked.getFullYear() === m.first.getFullYear()
@@ -3319,6 +3377,20 @@ function BillsCalendar({ bills, transactions, dataSince, onOpen }) {
           })}
         </div>
       </div>
+
+      {(() => {
+        const ws = weekStartOf(selected);
+        const row = plan.get(ws.getTime());
+        if (!row) return null;
+        const we = new Date(ws); we.setDate(we.getDate() + 6);
+        const fmt = d => d.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+        return (
+          <>
+            <div className="sec">Week of {fmt(ws)} – {fmt(we)}</div>
+            <WeekPlanCard key={ws.getTime()} row={row} taxRate={taxRate} isNow={sameDay(ws, weekStartOf(today))} open />
+          </>
+        );
+      })()}
 
       <div className="sec">{selected.toLocaleDateString("en-US",{weekday:"long",month:"long",day:"numeric"})}</div>
       {selItems.length === 0 ? (

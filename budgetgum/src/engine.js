@@ -465,12 +465,106 @@ export function billOccurrences(env, transactions, start, end, dataSince = null)
       : "overdue";
     out.push({
       env, due, key, status,
-      amount: paidAmount > 0 ? paidAmount : targetAmount(env, key),
+      amount: paidAmount > 0 ? paidAmount : occurrenceAmount(env, key),
       paidDate: hits.length ? hits.map(t => t.date).sort().slice(-1)[0] : null,
     });
     due = step(due);
   }
   return out;
+}
+
+// ── Week-by-week earning plan ────────────────────────────────────────────────
+//
+// "How much do I need to earn THIS week?" — not the steady average (that's
+// monthlyExpenses), but the real number given what's due when and what's
+// already set aside.
+//
+// Each unpaid bill occurrence is spread evenly over the weeks leading up to
+// its due date. The first upcoming occurrence of a bill is spread from this
+// week; each later one from the previous occurrence's due date (you start
+// saving for next month's rent once this month's is due). Money already in
+// the envelope (`funded`) covers the earliest occurrences first, so funding a
+// bill lowers the weeks before it. Overdue bills land entirely on this week.
+//
+//   Rent $1,450 due in 2 weeks, $1,000 already funded → $225 + $225
+//
+// Spending budgets and goal pace are added at their steady weekly rate. The
+// result is grossed up by the tax set-aside, like the Monthly goal. Weeks run
+// Sunday–Saturday, matching incomeByWeek and the Bills views.
+export function weekStartOf(d) {
+  const s = startOfDay(d);
+  s.setDate(s.getDate() - s.getDay());
+  return s;
+}
+
+// What one occurrence of a bill should cost. Debts use the payment that beats
+// a 0% deadline when there is one (same as the debt card and Monthly page).
+function occurrenceAmount(env, key) {
+  if (env.type === TYPES.DEBT) {
+    const plan = promoPlan(env);
+    if (plan) return Math.max(plan.monthly, env.minimumPayment || 0);
+  }
+  return targetAmount(env, key);
+}
+
+export function weeklyPlan(envelopes, transactions, { dataSince = null, from = new Date(), weeks = 8, taxRate = 0 } = {}) {
+  const week0 = weekStartOf(from);
+  const starts = Array.from({ length: weeks }, (_, i) => addDays(week0, i * 7));
+  const lastEnd = addDays(starts[weeks - 1], 6);
+  const idxOf = d => Math.floor(daysBetween(week0, weekStartOf(d)) / 7);
+
+  const rows = starts.map(start => ({
+    start, end: addDays(start, 6),
+    dueThisWeek: [],   // { env, due, amount, remaining }
+    billsDue: 0,       // this week's share of bills due this week
+    setAside: 0,       // this week's share of bills due in later weeks
+    spending: 0, goals: 0,
+  }));
+
+  for (const env of envelopes) {
+    if (!isBill(env.type)) continue;
+    // Occurrences from the oldest unsettled one through the first one past the
+    // last shown week (its savings window may start inside the view).
+    const back = addDays(week0, -120);
+    const all = billOccurrences(env, transactions, back, addDays(lastEnd, 370), dataSince)
+      .filter(o => o.status === "overdue" || o.due >= week0);
+    const occ = [];
+    for (const o of all) { occ.push(o); if (o.due > lastEnd) break; }
+
+    let funded = Math.max(0, env.funded || 0);
+    let prevDue = null;
+    for (const o of occ) {
+      const full = o.status === "paid" ? 0 : occurrenceAmount(env, o.key);
+      const cover = Math.min(funded, full);
+      funded -= cover;
+      const remaining = Math.max(0, full - cover);
+
+      const dueIdx = Math.max(0, idxOf(o.due));
+      const fromIdx = Math.max(0, prevDue ? idxOf(prevDue) : 0);
+      prevDue = o.due;
+      if (o.status === "paid" || o.status === "nodata") continue;
+
+      if (dueIdx < weeks) rows[dueIdx].dueThisWeek.push({ env, due: o.due, amount: full, remaining, status: o.status });
+      if (remaining <= 0) continue;
+      const span = Math.max(1, dueIdx - Math.min(fromIdx, dueIdx) + 1);
+      const slice = remaining / span;
+      for (let i = Math.min(fromIdx, dueIdx); i <= dueIdx && i < weeks; i++) {
+        if (i === dueIdx) rows[i].billsDue += slice;
+        else rows[i].setAside += slice;
+      }
+    }
+  }
+
+  const perWeek = m => (m * 12) / 52;
+  const spendingWk = perWeek(envelopes.filter(e => e.type === TYPES.SPENDING).reduce((s, e) => s + (e.monthlyBudget || 0), 0));
+  const goalsWk = perWeek(envelopes.filter(e => e.type === TYPES.GOAL)
+    .reduce((s, e) => s + (e.frequency === "weekly" ? suggestedPayment(e) * 52 / 12 : e.frequency === "annual" ? suggestedPayment(e) / 12 : suggestedPayment(e)), 0));
+
+  const gross = taxRate > 0 && taxRate < 100 ? 1 / (1 - taxRate / 100) : 1;
+  return rows.map(r => {
+    const need = r.billsDue + r.setAside + spendingWk + goalsWk;
+    return { ...r, spending: spendingWk, goals: goalsWk, need, taxes: need * gross - need, earn: need * gross };
+  });
 }
 
 // All bills' occurrences in a range, sorted by date.
