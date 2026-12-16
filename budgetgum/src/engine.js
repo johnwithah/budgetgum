@@ -769,6 +769,34 @@ export function promoRisk(env) {
   return { status: "ok", daysLeft, message: `${daysLeft} days of 0% left` };
 }
 
+// ── What it takes to beat the 0% deadline ───────────────────────────────────
+//
+//   $3,500 owed, 0% ends Jun 15, due on the 1st → 6 payments left
+//   (Jan 1 … Jun 1) → $584/mo
+//
+// Always counted in MONTHLY payments on the card's due day, whatever the
+// envelope's frequency, because that's how card statements work. Like
+// suggestedPayment this re-derives from the CURRENT balance, so overpaying one
+// month lowers every month after it. It answers a different question from
+// suggestedPayment, though: that one aims at your own payoff date, this one aims
+// at the promo cliff. Returns null when there's no live promo or nothing owed.
+export function promoPlan(env, from = new Date()) {
+  if (env.type !== TYPES.DEBT || !env.promoEndDate) return null;
+  const balance = env.currentBalance || 0;
+  if (balance <= 0) return null;
+  const promoEnd = startOfDay(new Date(env.promoEndDate + "T00:00:00"));
+  const today = startOfDay(from);
+  if (promoEnd <= today) return null;
+
+  const months = periodsRemaining({ ...env, frequency: "monthly", targetDate: env.promoEndDate }, from);
+  return {
+    months,
+    monthly: Math.ceil(balance / months),
+    promoEnd,
+    daysLeft: daysBetween(today, promoEnd),
+  };
+}
+
 // ═════════════════════════════════════════════════════════════════════════════
 // SAFE TO SPEND
 // ═════════════════════════════════════════════════════════════════════════════

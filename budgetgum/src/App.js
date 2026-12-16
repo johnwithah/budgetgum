@@ -6,7 +6,7 @@ import {
   TYPES, TYPE_META, isBill, hasTarget,
   activeDueDate, periodLabel,
   lockDate, isLocked, isPaid, paidThisPeriod, periodKey, paymentHistory,
-  spentThisMonth, targetAmount, suggestedPayment, progress, scheduleVariance, promoRisk,
+  spentThisMonth, targetAmount, suggestedPayment, progress, scheduleVariance, promoRisk, promoPlan,
   spentInMonth,
   billAmountStats, amountDrift, periodDueFor, periodDueForTx, dueDateOptions,
   safeToSpend, shortfall, upcomingLocks, buildAlerts, overdueInfo,
@@ -3188,7 +3188,15 @@ function DebtCard({ env, onClick }) {
   const variance = scheduleVariance(env);
   const risk = promoRisk(env);
   const sugg = suggestedPayment(env);
+  const plan = promoPlan(env);
   const orig = env.originalBalance || 0;
+  const fmtDate = d => d.toLocaleDateString("en-US",{month:"short",day:"numeric",year:"numeric"});
+  // The unpaid part of the bar is cut into one segment per monthly payment left
+  // before 0% ends, so you can see the months remaining at a glance. The first
+  // segment (this month's payment) is lit a little brighter. Past 36 the slices
+  // would be too thin to read, so the bar stays plain.
+  const segs = plan && plan.months > 1 && plan.months <= 36 ? plan.months : 0;
+  const segW = (100 - pct) / (plan ? plan.months : 1);
   return (
     <button className="card" onClick={onClick} style={{padding:17,textAlign:"left",width:"100%",border:risk&&risk.status!=="ok"?"1px solid #ffd60a44":"none"}}>
       <div style={{display:"flex",alignItems:"center",gap:11,marginBottom:13}}>
@@ -3204,32 +3212,56 @@ function DebtCard({ env, onClick }) {
           <div style={{fontSize:11,color:"#48484a"}}>of {money(orig)}</div>
         </div>
       </div>
-      <div className="bar" style={{height:7,marginBottom:8}}>
-        <div className="fill" style={{width:`${pct}%`,background:"linear-gradient(90deg,#30d158,#c5f135)"}}/>
+      <div className="bar" style={{height:7,marginBottom:8,position:"relative"}}>
+        {plan && <div style={{position:"absolute",top:0,bottom:0,left:`${pct}%`,width:`${segW}%`,background:"#48484a"}}/>}
+        <div className="fill" style={{position:"relative",width:`${pct}%`,background:"linear-gradient(90deg,#30d158,#c5f135)"}}/>
+        {Array.from({length:Math.max(0,segs-1)},(_,i)=>(
+          <div key={i} style={{position:"absolute",top:0,bottom:0,width:2,marginLeft:-1,left:`${pct+segW*(i+1)}%`,background:"#1c1c1e"}}/>
+        ))}
       </div>
       <div style={{display:"flex",justifyContent:"space-between",fontSize:12,marginBottom:12}}>
         <span style={{color:"#30d158",fontWeight:600}}>{Math.round(pct)}% paid off</span>
-        {variance !== null && (
+        {plan ? (
+          <span style={{color:"#8e8e93",fontWeight:600}}>{plan.months} {plan.months===1?"month":"months"} left at 0%</span>
+        ) : variance !== null && (
           <span style={{color:variance>=0?"#30d158":"#ff9f0a",fontWeight:600}}>
             {variance>=0 ? `${money(variance)} ahead` : `${money(Math.abs(variance))} behind`}
           </span>
         )}
       </div>
-      <div style={{background:"#2c2c2e",borderRadius:10,padding:"10px 12px",display:"flex",justifyContent:"space-between",alignItems:"center"}}>
-        <div>
-          <div style={{fontSize:11,color:"#8e8e93"}}>Suggested {env.frequency||"monthly"}</div>
-          <div style={{fontSize:17,fontWeight:700,letterSpacing:"-.5px",color:"#c5f135"}}>{money(sugg)}</div>
+      {plan ? (
+        <div style={{background:"#2c2c2e",borderRadius:10,padding:"10px 12px",display:"flex",justifyContent:"space-between",alignItems:"center"}}>
+          <div>
+            <div style={{fontSize:11,color:"#8e8e93"}}>Pay monthly</div>
+            <div style={{fontSize:17,fontWeight:700,letterSpacing:"-.5px",color:"#c5f135"}}>
+              {money(plan.monthly)}<span style={{fontSize:13,fontWeight:600,color:"#8e8e93"}}> × {plan.months}</span>
+            </div>
+          </div>
+          <div style={{textAlign:"right"}}>
+            <div style={{fontSize:11,color:"#8e8e93"}}>0% ends</div>
+            <div style={{fontSize:13,fontWeight:600}}>{fmtDate(plan.promoEnd)}</div>
+            <div style={{fontSize:11,color:"#48484a"}}>{plan.daysLeft} days</div>
+          </div>
         </div>
-        <div style={{fontSize:11,color:"#48484a",textAlign:"right",maxWidth:130,lineHeight:1.4}}>to finish on time</div>
-      </div>
+      ) : (
+        <div style={{background:"#2c2c2e",borderRadius:10,padding:"10px 12px",display:"flex",justifyContent:"space-between",alignItems:"center"}}>
+          <div>
+            <div style={{fontSize:11,color:"#8e8e93"}}>Suggested {env.frequency||"monthly"}</div>
+            <div style={{fontSize:17,fontWeight:700,letterSpacing:"-.5px",color:"#c5f135"}}>{money(sugg)}</div>
+          </div>
+          <div style={{fontSize:11,color:"#48484a",textAlign:"right",maxWidth:130,lineHeight:1.4}}>to finish on time</div>
+        </div>
+      )}
+      {plan && env.targetDate && sugg > plan.monthly && (
+        <div style={{marginTop:8,fontSize:11,color:"#8e8e93",textAlign:"center"}}>
+          {money(sugg)}/{env.frequency==="weekly"?"wk":env.frequency==="annual"?"yr":"mo"} to hit your payoff date of {fmtDate(new Date(env.targetDate+"T00:00:00"))}
+        </div>
+      )}
       {risk && risk.status !== "ok" && (
         <div style={{marginTop:10,background:"#2a1f08",border:"1px solid #ffd60a33",borderRadius:10,padding:"9px 11px",display:"flex",gap:8,alignItems:"flex-start"}}>
           <span style={{fontSize:14}}>⚠️</span>
           <div style={{fontSize:12,color:"#ffd60a",lineHeight:1.45}}>{risk.message}</div>
         </div>
-      )}
-      {risk && risk.status === "ok" && (
-        <div style={{marginTop:8,fontSize:11,color:"#30d158",textAlign:"center"}}>0% APR — {risk.daysLeft} days left</div>
       )}
     </button>
   );
