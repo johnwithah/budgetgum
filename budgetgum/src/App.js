@@ -15,7 +15,7 @@ import {
   owedToYou, owedStatus, oldestOpenOwed, noteActive, noteSummary,
   isShared, shareCovers, shareStatuses, suggestShareSplit, shareBreakdown,
   incomeByMonth, incomeBySource, incomeByWeek, incomeStats, incomeTransactions,
-  monthlyExpenses, perPaycheck, PAY_FREQUENCIES,
+  monthlyExpenses, perPaycheck, PAY_FREQUENCIES, suggestedBudget,
   money, daysBetween, DOW,
 } from "./engine";
 
@@ -584,6 +584,15 @@ export default function App() {
       showToast("Envelope created");
     }
     setEditEnv(null);
+  }
+
+  // Set spending budgets from the suggestions in Insights → Spending.
+  // `budgets` maps envelope id → new monthlyBudget.
+  function setBudgets(budgets) {
+    const ids = Object.keys(budgets);
+    if (!ids.length) return;
+    setEnvelopes(p => p.map(e => budgets[e.id] != null ? { ...e, monthlyBudget: budgets[e.id] } : e));
+    showToast(ids.length === 1 ? "Budget updated" : `${ids.length} budgets updated`);
   }
 
   function deleteEnvelope(id) {
@@ -1250,6 +1259,7 @@ export default function App() {
               </div>
             ) : (
               <SpendingView envelopes={spendingEnvelopes} transactions={transactions}
+                dataSince={dataSince} taxRate={state.taxSetAside ?? 25} onSetBudgets={setBudgets}
                 onOpen={env=>setDetailEnv(env)} />
             )
           )}
@@ -1404,7 +1414,7 @@ export default function App() {
                       onFixDeposits={()=>{ fixAllDeposits(); setSettings(false); }}
                       onDisconnectBank={async()=>{ await api("/api/disconnect_bank"); setBankConnected(false); setAccounts([]); showToast("Bank disconnected"); }}
                       onLogout={logout} onClose={()=>setSettings(false)} onToast={showToast} />}
-      {editEnv   && <EnvelopeForm initial={editEnv} onSave={saveEnvelope} onCancel={()=>setEditEnv(null)} />}
+      {editEnv   && <EnvelopeForm initial={editEnv} transactions={transactions} dataSince={dataSince} onSave={saveEnvelope} onCancel={()=>setEditEnv(null)} />}
       {showArchive && <ArchiveSheet envelopes={archivedEnvelopes} transactions={transactions}
                       onOpen={env=>{ setDetailEnv(env); setShowArchive(false); }}
                       onClose={()=>setShowArchive(false)} />}
@@ -2639,7 +2649,76 @@ function EmptyState({ onAdd }) {
 // Funded balances never appear here. This is purely about the monthly plan and
 // the real debits against it.
 // ═════════════════════════════════════════════════════════════════════════════
-function SpendingView({ envelopes, transactions, onOpen }) {
+// Budgets suggested from your own history (suggestedBudget in engine.js).
+// Lists only the categories whose plan is meaningfully off — at least $10
+// and 10% from the suggestion, either way — so a budget that's close enough
+// doesn't nag. Applying one only changes monthlyBudget; nothing is moved.
+function BudgetSuggestions({ envelopes, transactions, dataSince, taxRate, onSetBudgets }) {
+  const [open, setOpen] = useState(false);
+  const rows = useMemo(() => envelopes.map(env => {
+    const sug = suggestedBudget(env, transactions, dataSince);
+    if (!sug) return null;
+    const plan = env.monthlyBudget || 0;
+    const diff = sug.amount - plan;                     // − = lower the budget
+    if (Math.abs(diff) < Math.max(10, plan * 0.1)) return null;
+    return { env, sug, plan, diff };
+  }).filter(Boolean).sort((a, b) => a.diff - b.diff), [envelopes, transactions, dataSince]);
+
+  if (!rows.length) return null;
+  const net = rows.reduce((s, r) => s + r.diff, 0);    // per month
+  const weeklyGig = perPaycheck(Math.abs(net), PAY_FREQUENCY) / (1 - taxRate / 100);
+  const applyAll = () => onSetBudgets(Object.fromEntries(rows.map(r => [r.env.id, r.sug.amount])));
+
+  return (
+    <div className="card" style={{padding:"14px 16px",marginBottom:16,border:"1px solid #c5f13533"}}>
+      <button onClick={()=>setOpen(o=>!o)}
+        style={{display:"flex",alignItems:"center",gap:10,width:"100%",background:"none",border:"none",padding:0,color:"#fff",fontFamily:"inherit",textAlign:"left",cursor:"pointer"}}>
+        <div style={{flex:1}}>
+          <div style={{fontSize:14.5,fontWeight:600}}>Suggested budgets</div>
+          <div style={{fontSize:12,color:"#8e8e93",marginTop:2,lineHeight:1.45}}>
+            {rows.length} {rows.length===1?"category":"categories"} off from what you really spend
+            {net < 0 && <> · using them lowers your weekly gig goal by <span style={{color:"#c5f135",fontWeight:600}}>{money(Math.round(weeklyGig))}</span></>}
+            {net > 0 && <> · using them raises your weekly gig goal by <span style={{color:"#ff9f0a",fontWeight:600}}>{money(Math.round(weeklyGig))}</span></>}
+          </div>
+        </div>
+        <span style={{color:"#8e8e93",fontSize:15}}>{open ? "▾" : "▸"}</span>
+      </button>
+
+      {open && (
+        <>
+          {rows.map(({ env, sug, plan, diff }) => (
+            <div key={env.id} style={{display:"flex",alignItems:"center",gap:10,padding:"11px 0",borderTop:".5px solid rgba(255,255,255,.07)",marginTop:11}}>
+              <EnvIcon env={env} size={30} radius={8} bg="transparent" />
+              <div style={{flex:1,minWidth:0}}>
+                <div style={{fontSize:14,fontWeight:600}}>{env.name}</div>
+                <div style={{fontSize:11.5,color:"#8e8e93",marginTop:1}}>
+                  {money(plan)} → <span style={{color:diff<0?"#c5f135":"#ff9f0a",fontWeight:600}}>{money(sug.amount)}</span>
+                  {" "}· avg of {sug.months.length} months
+                </div>
+                <div style={{fontSize:10.5,color:"#48484a",marginTop:1}}>
+                  {sug.months.slice().reverse().map(m => `${m.shortLabel} ${money(Math.round(m.spent))}`).join(" · ")}
+                </div>
+              </div>
+              <button className="link" style={{fontSize:13.5,fontWeight:600,color:"#0a84ff"}}
+                onClick={()=>onSetBudgets({ [env.id]: sug.amount })}>Use</button>
+            </div>
+          ))}
+          {rows.length > 1 && (
+            <button className="btn-green" style={{width:"100%",marginTop:12}} onClick={applyAll}>
+              Use all {rows.length} suggestions
+            </button>
+          )}
+          <div style={{fontSize:11,color:"#48484a",marginTop:10,lineHeight:1.5}}>
+            Based on your full months of spending in each category (up to 6). The money
+            already set aside in each envelope stays where it is.
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+function SpendingView({ envelopes, transactions, dataSince, taxRate = 25, onSetBudgets, onOpen }) {
   const now = new Date();
   const [offset, setOffset] = useState(0);   // 0 = this month, 1 = last month, …
 
@@ -2662,6 +2741,9 @@ function SpendingView({ envelopes, transactions, onOpen }) {
 
   return (
     <>
+      <BudgetSuggestions envelopes={envelopes} transactions={transactions} dataSince={dataSince}
+        taxRate={taxRate} onSetBudgets={onSetBudgets} />
+
       {/* Month pager */}
       <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",marginBottom:16}}>
         <button className="link" style={{fontSize:22,color:"#8e8e93",padding:"0 6px"}}
@@ -3475,7 +3557,7 @@ function GoalCard({ env, onClick }) {
   );
 }
 
-function EnvelopeForm({ initial, onSave, onCancel }) {
+function EnvelopeForm({ initial, transactions = [], dataSince, onSave, onCancel }) {
   const [f, setF] = useState({
     type: initial.type || TYPES.SPENDING,
     name: initial.name || "", icon: initial.icon || "💳", color: initial.color || "#0a84ff",
@@ -3577,7 +3659,18 @@ function EnvelopeForm({ initial, onSave, onCancel }) {
       <input className="in" value={f.name} onChange={e=>set("name",e.target.value)} placeholder={f.type===TYPES.DEBT?"Amex Blue Cash":"Groceries"} />
 
       {f.type === TYPES.SPENDING && (<><Label>Monthly budget</Label>
-        <input className="in" type="number" value={f.monthlyBudget} onChange={e=>set("monthlyBudget",e.target.value)} placeholder="600" /></>)}
+        <input className="in" type="number" value={f.monthlyBudget} onChange={e=>set("monthlyBudget",e.target.value)} placeholder="600" />
+        {(() => {
+          const sug = initial.id ? suggestedBudget({ ...initial, type: TYPES.SPENDING }, transactions, dataSince) : null;
+          if (!sug || Number(f.monthlyBudget) === sug.amount) return null;
+          return (
+            <div style={{display:"flex",alignItems:"center",gap:8,marginTop:7,fontSize:12,color:"#8e8e93",lineHeight:1.45}}>
+              <div style={{flex:1}}>You've averaged {money(Math.round(sug.average))}/mo over the last {sug.months.length} months</div>
+              <button type="button" className="link" style={{fontSize:12.5,fontWeight:600,color:"#0a84ff"}}
+                onClick={()=>set("monthlyBudget", String(sug.amount))}>Use {money(sug.amount)}</button>
+            </div>
+          );
+        })()}</>)}
 
       {f.type === TYPES.RECURRING && (<><Label>Amount</Label>
         <input className="in" type="number" value={f.billAmount} onChange={e=>set("billAmount",e.target.value)} placeholder="15.99" /></>)}

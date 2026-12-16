@@ -604,6 +604,58 @@ export function spendingHistory(env, transactions, count = 6) {
   return out;
 }
 
+// ── A budget suggested by what you've actually spent ─────────────────────────
+//
+//   Groceries: Sep $410, Oct $365, Nov $452 → average $409 → suggest $410
+//
+// Only FULL months count: never the current month (not over yet), and never a
+// month that started before there was data for this envelope — before your
+// import date, or before the envelope's earliest sign of life (its creation
+// date or its first transaction, whichever is earlier, since old purchases can
+// be sorted into a new envelope). A month with no purchases inside that window
+// is a real $0 month and counts.
+//
+// It's the average, not the median, on purpose: a spending envelope's funding
+// carries over, so a budget equal to the average covers the odd big month
+// with the slack from the quiet ones. Rounded up to $5 (or $10 over $100).
+// Returns null with fewer than 2 full months — one month is an anecdote.
+export function suggestedBudget(env, transactions, dataSince = null, from = new Date(), maxMonths = 6) {
+  if (env.type !== TYPES.SPENDING) return null;
+  const mine = transactions.filter(t => t.envelopeId === env.id && t.date);
+  const firstTx = mine.reduce((m, t) => (!m || t.date < m ? t.date : m), null);
+  const born = envelopeBorn(env);
+  let start = firstTx ? startOfDay(new Date(firstTx + "T00:00:00")) : born;
+  if (born && start && born < start) start = born;
+  if (dataSince) {
+    const ds = startOfDay(new Date(dataSince + "T00:00:00"));
+    if (!isNaN(ds.getTime()) && (!start || ds > start)) start = ds;
+  }
+  if (!start) return null;
+
+  const months = [];
+  for (let i = 1; i <= maxMonths; i++) {
+    const d = new Date(from.getFullYear(), from.getMonth() - i, 1);
+    if (d < start) break;            // month began before there was data
+    months.push({
+      key: `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`,
+      shortLabel: d.toLocaleDateString("en-US", { month: "short" }),
+      spent: Math.max(0, spentInMonth(env, transactions, d.getFullYear(), d.getMonth())),
+    });
+  }
+  if (months.length < 2) return null;
+
+  const spents = months.map(m => m.spent);
+  const average = spents.reduce((s, v) => s + v, 0) / months.length;
+  const step = average > 100 ? 10 : 5;
+  return {
+    amount: Math.ceil(average / step) * step,
+    average,
+    low: Math.min(...spents),
+    high: Math.max(...spents),
+    months,                           // most recent first
+  };
+}
+
 // How much more you'd fund to fully cover this month's plan — the "funding gap."
 // This is the forward-looking guide: fund toward it to get (and stay) ahead.
 export function fundingGap(env) {
